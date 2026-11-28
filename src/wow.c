@@ -1,6 +1,8 @@
 #include "mt7601u_cmd.h"
 #include "mt7601u_runtime.h"
 #include "mt7601u_wow.h"
+#include "mt7601u_power.h"
+#include "mt7601u_rekey.h"
 
 #define FCE_ROUTE_MASK		(3u << 24)
 #define FCE_ROUTE_MCU		(1u << 24)
@@ -18,7 +20,26 @@ static struct {
 	uint8_t usb_armed, suspended, routed, signalled, woke;
 	uint32_t saved_route;
 	uint32_t rx_count;
+	/* WoW config type 1 event mask (IMILAB 0xfb34) and the reason for
+	 * the last wake (0xfb7c). */
+	uint32_t events;
+	uint32_t wake_reason;
+	/* WoW feature 5 (IMILAB 0xfc01): hold USB state over suspend. */
+	uint8_t usb_hold;
 } wow;
+
+/* Config type 1 event bits this image acts on: magic packet (required),
+ * PTK renewal and GTK rekey failure. */
+#define WOW_EVENT_MAGIC		(1u << 0)
+#define WOW_EVENTS_SUPPORTED	(WOW_EVENT_MAGIC | (1u << 9) | (1u << 10))
+
+/* IMILAB 0x2bb0/0x27d0 drop short routed buffers (under 0x35 bytes with
+ * RXINFO and RXWI) and frames with CRC, ICV or MIC errors. */
+#define RX_MIN_MPDU		(0x35u - 28u)
+#define RX_CRC_ERROR		(1u << 8)
+#define RX_ICV_ERROR		(1u << 9)
+#define RX_MIC_ERROR		(1u << 10)
+
 
 static uint32_t word(const uint8_t *value)
 {
@@ -42,14 +63,22 @@ static void stop_routing(void)
 uint32_t mt7601u_wow_command(uint32_t command, const uint8_t *payload, uint16_t length)
 {
 	if (command == CMD_WOW_CONFIG) {
+		/* IMILAB cmd_wow_config logs the type it was given. */
+		if (length >= 4u)
+			mt7601u_log_printf("WoW config type: %d\n", word(payload));
 		if (!wow.enabled || wow.routed || length < 4u)
 			return 1;
 		switch (word(payload)) {
-		case 1: /* Magic detection mask, no auxiliary events. */
+		case 2: /* PTK, replay counter, cipher, AID. */
+			return mt7601u_rekey_config(payload, length);
+		case 1: /* Magic detection plus optional rekey wake events. */
 			if (length != 16u || word(payload + 4) != 1u ||
-			    word(payload + 8) != 1u || word(payload + 12) != 0u)
+			    (word(payload + 8) & WOW_EVENT_MAGIC) == 0u ||
+			    (word(payload + 8) & ~WOW_EVENTS_SUPPORTED) != 0u ||
+			    word(payload + 12) != 0u)
 				return 1;
 			wow.magic = 1;
+			wow.events = word(payload + 8);
 			return 0;
 		case 3: /* Station address, BSSID, connected. */
 			if (length != 20u || word(payload + 16) != 1u ||
@@ -66,7 +95,12 @@ uint32_t mt7601u_wow_command(uint32_t command, const uint8_t *payload, uint16_t 
 		}
 	}
 
-	if (length != 8u || word(payload + 4) > 1u)
+	if (length != 8u)
+		return 1;
+	/* IMILAB cmd_wow_feature (ILM 0x1dc8) logs before any validation. */
+	mt7601u_log_printf("Feature Enable parameter: %d, option: %d \n",
+			   word(payload), word(payload + 4));
+	if (word(payload + 4) > 1u)
 		return 1;
 	uint32_t option = word(payload + 4);
 	switch (word(payload)) {
@@ -74,15 +108,19 @@ uint32_t mt7601u_wow_command(uint32_t command, const uint8_t *payload, uint16_t 
 		stop_routing();
 		wow.enabled = (uint8_t)option;
 		wow.magic = wow.associated = wow.usb_method = 0;
+		wow.events = 0;
 		wow.woke = 0;
 		if (option)
 			wow.rx_count = 0;
 		return 0;
 	case 3: /* Switch RX between host and MCU. */
 		if (!option) {
+			mt7601u_log_printf("host state 0\n");
 			stop_routing();
+			mt7601u_power_host_awake();
 			return 0;
 		}
+		mt7601u_log_printf("host state 1 traffic switch\n");
 		if (!wow.enabled || !wow.magic || !wow.associated || !wow.usb_method)
 			return 1;
 		if (!wow.routed) {
@@ -98,6 +136,9 @@ uint32_t mt7601u_wow_command(uint32_t command, const uint8_t *payload, uint16_t 
 			return 1;
 		wow.usb_method = 1;
 		return 0;
+	case 5: /* Hold USB state over suspend (IMILAB cmd_wow_feature 5). */
+		wow.usb_hold = (uint8_t)option;
+		return 0;
 	default:
 		return 1;
 	}
@@ -106,6 +147,32 @@ uint32_t mt7601u_wow_command(uint32_t command, const uint8_t *payload, uint16_t 
 uint32_t mt7601u_wow_status(void)
 {
 	return 0x574f5700u | ((uint32_t)wow.routed << 1) | wow.woke;
+}
+
+int mt7601u_wow_enabled(void)
+{
+	return wow.enabled != 0u;
+}
+
+int mt7601u_wow_usb_hold(void)
+{
+	return wow.usb_hold != 0u;
+}
+
+int mt7601u_wow_routed(void)
+{
+	return wow.routed != 0u;
+}
+
+int mt7601u_wow_signalled(void)
+{
+	return wow.signalled != 0u;
+}
+
+void mt7601u_wow_addresses(const uint8_t **station, const uint8_t **bssid)
+{
+	*station = wow.station;
+	*bssid = wow.bssid;
 }
 
 uint32_t mt7601u_wow_rx_count(void)
@@ -130,6 +197,11 @@ void mt7601u_wow_reset(void)
 {
 	mt7601u_wow_usb_arm(0);
 	wow.enabled = wow.magic = wow.associated = wow.usb_method = 0;
+	wow.events = 0;
+	/* IMILAB keeps feature 5 and keys until reboot; a bus reset ends the
+	 * session here. */
+	wow.usb_hold = 0;
+	mt7601u_rekey_reset();
 }
 
 static int equal_address(const uint8_t *first, const uint8_t *second)
@@ -180,18 +252,60 @@ static int is_magic_frame(const uint8_t *frame, unsigned length, uint32_t rxinfo
 	return magic_payload(payload, length - header);
 }
 
-int mt7601u_wow_receive(const uint8_t *frame, unsigned length, uint32_t rxinfo)
+uint32_t mt7601u_wow_events(void)
+{
+	return wow.events;
+}
+
+/* USB wake sequence from IMILAB's in-band wake at ILM 0x3568. Only a
+ * suspended host with remote wake armed can be signalled. */
+void mt7601u_wow_wake(uint32_t reason)
+{
+	if (!wow.suspended || wow.signalled)
+		return;
+	wow.wake_reason = reason;
+	mt7601u_log_printf("Enable USB remote capability BIT17 \n");
+	USB_DMA_CFG |= USB_WAKE_ENABLE;
+	SYS_REG(0x80) |= SYS_USB_WAKE_SIGNAL;
+	mt7601u_log_printf("0x238:%08x, 0x1200:%08x\n", USB_DMA_CFG,
+			   WLAN_REG(0x1200));
+	wow.signalled = 1;
+	wow.woke = 1;
+}
+
+/* IMILAB 0x2bb0/0x27d0 for frames it goes on to inspect. */
+static int routed_frame_valid(unsigned length, uint32_t rxinfo)
+{
+	if (length < RX_MIN_MPDU || (rxinfo & RX_CRC_ERROR) != 0u)
+		return 0;
+	if ((rxinfo & RX_ICV_ERROR) != 0u) {
+		mt7601u_log_printf("IcvErr \n");
+		return 0;
+	}
+	if ((rxinfo & RX_MIC_ERROR) != 0u) {
+		mt7601u_log_printf("MicErr \n");
+		return 0;
+	}
+	return 1;
+}
+
+int mt7601u_wow_receive(const uint8_t *frame, unsigned length, uint32_t rxinfo,
+		const uint8_t *rxwi)
 {
 	if (!wow.routed)
 		return 0;
 	if (wow.suspended)
 		wow.rx_count++;
-	if (wow.suspended && !wow.signalled && is_magic_frame(frame, length, rxinfo)) {
-		/* USB wake sequence from IMILAB's in-band wake at ILM 0x3568. */
-		USB_DMA_CFG |= USB_WAKE_ENABLE;
-		SYS_REG(0x80) |= SYS_USB_WAKE_SIGNAL;
-		wow.signalled = 1;
-		wow.woke = 1;
+	if (wow.suspended && !wow.signalled && is_magic_frame(frame, length, rxinfo))
+		mt7601u_wow_wake(1u);
+	/* IMILAB 0x2bb0 stops processing routed frames once the host has been
+	 * signalled. Data frames go to the WoW rekey path (0x3668) and then,
+	 * like management frames, to advanced power saving. */
+	if (!wow.signalled && routed_frame_valid(length, rxinfo)) {
+		if (wow.enabled && ((frame[0] >> 2) & 3u) == 2u)
+			mt7601u_rekey_receive(frame, length, rxinfo, rxwi);
+		if (!wow.signalled)
+			mt7601u_power_receive(frame, length, rxinfo);
 	}
 	return 1;
 }

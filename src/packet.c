@@ -221,7 +221,7 @@ void mt7601u_packet_receive(struct mt7601u_runtime *r)
 			unsigned mpdu = (rxctl >> 16) & 4095,
 				 pad = (rxinfo & (1u << 14)) ? 2 : 0;
 			valid = mpdu >= 10 && mpdu + 28 + pad <= length;
-			if (valid && mt7601u_wow_receive(p + 28, mpdu, rxinfo))
+			if (valid && mt7601u_wow_receive(p + 28, mpdu, rxinfo, p + 4))
 				goto reclaim;
 			valid = valid && !(rxinfo & 7u) && !(rxzero & 0xffffff00u);
 		}

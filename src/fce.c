@@ -7,6 +7,7 @@
 #include "mt7601u_hw.h"
 #include "mt7601u_cmd.h"
 #include "mt7601u_log_ring.h"
+#include "mt7601u_power.h"
 
 static void dma_barrier(void)
 {
@@ -92,7 +93,7 @@ void mt7601u_fce_init(struct mt7601u_runtime *runtime)
 	uint32_t value;
 
 	init_buffer_ring(&state->tx0, &state->tx0_payload[0][0],
-		MT7601U_FCE_CMD_BYTES, MT7601U_FCE_TX0_BYTES);
+		MT7601U_FCE_TX0_BYTES, MT7601U_FCE_TX0_BYTES);
 	init_buffer_ring(&state->tx1, &state->tx1_payload[0][0],
 		MT7601U_FCE_TX1_BYTES, MT7601U_FCE_TX1_BYTES);
 	init_free_ring(&state->cpu_cmd);
@@ -137,6 +138,7 @@ void mt7601u_fce_init(struct mt7601u_runtime *runtime)
 	value = FCE_PDMA_GLOBAL_CONF;
 	FCE_PDMA_GLOBAL_CONF = value | 5u;
 	state->count_a8 = FCE_PDMA_GLOBAL_CONF;
+	mt7601u_cpu_tx_attach(state);
 	runtime->stage_mask |= MT7601U_STAGE_FCE;
 }
 
@@ -154,11 +156,14 @@ static void copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t length)
 		*dst++ = *src++;
 }
 
-static void send_command_response(struct mt7601u_runtime *runtime,
-		uint32_t txinfo, uint32_t status, const uint8_t *payload,
-		uint16_t payload_length)
+/* RX FCE info bit 15: the MCU generated this packet on its own. */
+#define FCE_INFO_SELF_GEN	(1u << 15)
+
+/* Queue one MCU-to-host packet on the command-response ring. info carries
+ * the sequence, event type, and SELF_GEN bits. Returns 0 once queued. */
+static int queue_response(struct mt7601u_fce_state *state, uint32_t info,
+		const uint8_t *payload, uint16_t payload_length)
 {
-	struct mt7601u_fce_state *state = &runtime->fce;
 	uint8_t index;
 	volatile uint8_t *desc;
 	uint32_t response;
@@ -166,24 +171,17 @@ static void send_command_response(struct mt7601u_runtime *runtime,
 	uint32_t copy_length;
 	uint32_t i;
 
-	if (((txinfo >> 16) & 0xfu) == 0u)
-		return;
-	if (!response_ring_available(state)) {
-		state->count_bad++;
-		return;
-	}
+	if (!response_ring_available(state))
+		return 1;
 
 	if (response_length < 8u)
 		response_length = 8u;
-	if (response_length > MT7601U_FCE_CMD_BYTES - 8u) {
-		state->count_bad++;
-		return;
-	}
+	if (response_length > MT7601U_FCE_RESP_BYTES - 8u)
+		return 1;
 
 	index = state->idx_resp;
 	desc = state->cmd_resp.desc[index];
-	response = (uint32_t)response_length | (txinfo & 0x000f0000u) |
-		0x58000000u | ((status & 0xfu) << 20) |
+	response = (uint32_t)response_length | info | 0x58000000u |
 		((uint32_t)(state->qsel & 3u) << 25);
 	copy_length = payload_length;
 	if (copy_length > response_length)
@@ -203,6 +201,160 @@ static void send_command_response(struct mt7601u_runtime *runtime,
 	state->idx_resp = (uint8_t)((index + 1u) & 1u);
 	FCE_CMD_CPU_IDX8 = state->idx_resp;
 	state->count_responses++;
+	return 0;
+}
+
+static void send_command_response(struct mt7601u_runtime *runtime,
+		uint32_t txinfo, uint32_t status, const uint8_t *payload,
+		uint16_t payload_length)
+{
+	struct mt7601u_fce_state *state = &runtime->fce;
+
+	if (((txinfo >> 16) & 0xfu) == 0u)
+		return;
+	if (queue_response(state, (txinfo & 0x000f0000u) |
+			((status & 0xfu) << 20), payload, payload_length))
+		state->count_bad++;
+}
+
+static int send_event(struct mt7601u_fce_state *state, uint32_t event,
+		uint32_t sequence, uint32_t word)
+{
+	uint8_t payload[8];
+
+	/* Explicit stores: an initializer may become a libc memset call. */
+	store_le32(payload, word);
+	store_le32(payload + 4, 0u);
+	return queue_response(state, FCE_INFO_SELF_GEN |
+			((sequence & 0xfu) << 16) | ((event & 0xfu) << 20),
+			payload, sizeof(payload));
+}
+
+#define PBF_INT_STA	0x0414u
+#define TXRXQ_PCNT	0x0438u
+#define TXQ_EVENT_COPIES	3u
+
+/* IMILAB's WIFI task (ILM 0xb6d0) runs these checks every tick. Its
+ * response pool lets it fire all copies at once and drop any that find no
+ * buffer. This ring holds one packet in flight, so unsent copies and
+ * acknowledged bits stay pending and go out on later passes instead. */
+static void send_events(struct mt7601u_fce_state *state)
+{
+	/* PBF_INT_STA report (IMILAB ILM 0x1d50): acknowledge each set bit
+	 * with the same read-modify-write and report them together. */
+	if (state->pbf_report != 0u) {
+		uint32_t status = WLAN_REG(PBF_INT_STA);
+
+		if ((status & 0x80u) != 0u) {
+			WLAN_REG(PBF_INT_STA) |= 0x80u;
+			state->pbf_pending |= 4u;
+		}
+		if ((status & 0x10000u) != 0u) {
+			WLAN_REG(PBF_INT_STA) |= 0x10000u;
+			state->pbf_pending |= 2u;
+		}
+		if ((status & 0x20000u) != 0u) {
+			WLAN_REG(PBF_INT_STA) |= 0x20000u;
+			state->pbf_pending |= 1u;
+		}
+	}
+	if (state->pbf_pending != 0u &&
+	    send_event(state, MCU_EVENT_PBF_INT, 0u, state->pbf_pending) == 0)
+		state->pbf_pending = 0u;
+
+	/* TX queue 2 watermarks with hysteresis (IMILAB ILM 0x1c24). Each
+	 * crossing is reported three times, with sequences 0, 1 and 2. */
+	if (state->txq_enable != 0u) {
+		uint32_t pages = (WLAN_REG(TXRXQ_PCNT) >> 16) & 0xffu;
+
+		if (pages >= state->txq_high && !state->txq_high_sent) {
+			state->txq_low_sent = 0u;
+			state->txq_high_sent = 1u;
+			state->txq_event = 1u;
+			state->txq_left = TXQ_EVENT_COPIES;
+		}
+		if (pages <= state->txq_low && !state->txq_low_sent) {
+			state->txq_high_sent = 0u;
+			state->txq_low_sent = 1u;
+			state->txq_event = 0u;
+			state->txq_left = TXQ_EVENT_COPIES;
+		}
+	}
+	while (state->txq_left != 0u &&
+	       send_event(state, MCU_EVENT_TXQ_WATERMARK,
+			  TXQ_EVENT_COPIES - state->txq_left,
+			  state->txq_event) == 0)
+		state->txq_left--;
+}
+
+static struct mt7601u_fce_state *cpu_tx_state;
+
+void mt7601u_cpu_tx_attach(struct mt7601u_fce_state *state)
+{
+	cpu_tx_state = state;
+}
+
+/* IMILAB 0x2838/0x28bc with their TXWI (0x2648/0x25c4), CPU ring submit
+ * (0x3f14) and reclaim (0x4150). One frame in flight, as IMILAB requires;
+ * always one segment (IMILAB's two-segment TXINFO length adds a pointer). */
+int mt7601u_cpu_tx(const uint8_t *frame, uint32_t length, uint8_t wcid,
+		uint8_t txwi_phy)
+{
+	struct mt7601u_fce_state *state = cpu_tx_state;
+	uint8_t *buffer;
+	uint32_t pad = ((length + 3u) & ~3u) - length;
+	uint32_t total = 20u + length + pad;
+	uint8_t slot;
+	volatile uint8_t *desc;
+	uint32_t i;
+
+	if (state == (struct mt7601u_fce_state *)0)
+		return 1;
+	buffer = state->cpu_tx_payload;
+	slot = state->idx_cmd & 1u;
+	while (state->cpu_tx_queued != state->cpu_tx_done &&
+	       (state->cpu_cmd.desc[state->cpu_tx_done & 1u][7] & 0x80u) != 0u) {
+		state->cpu_cmd.desc[state->cpu_tx_done & 1u][7] |= 0xC0u;
+		state->cpu_cmd.desc[state->cpu_tx_done & 1u][5] |= 0x40u;
+		state->cpu_tx_done++;
+	}
+	desc = state->cpu_cmd.desc[slot];
+	if (state->cpu_tx_queued != state->cpu_tx_done ||
+	    total > MT7601U_FCE_CPU_TX_BYTES || (desc[7] & 0x80u) == 0u)
+		return 1;
+
+	/* TXWI: MCS 0 in the requested PHY mode, no ACK request, BA window
+	 * 7, and the WCID whose key the MAC uses for a protected frame. */
+	for (i = 0u; i < 20u; i++)
+		buffer[i] = 0u;
+	buffer[3] = txwi_phy;
+	buffer[4] = 0x1Cu;
+	buffer[5] = wcid;
+	buffer[6] = (uint8_t)length;
+	buffer[7] = (uint8_t)((length >> 8) & 0xFu);
+	for (i = 0u; i < length; i++)
+		buffer[20u + i] = frame[i];
+	for (; i < length + pad; i++)
+		buffer[20u + i] = 0u;
+	dma_barrier();
+
+	store_le32(desc, (uint32_t)(uintptr_t)buffer);
+	store_le16(desc + 6, (uint16_t)((load_le16(desc + 6) & 0xC000u) | total));
+	desc[7] |= 0x40u;
+	store_le32(desc + 8, 0u);
+	store_le16(desc + 4, (uint16_t)(load_le16(desc + 4) & 0xC000u));
+	desc[7] &= 0x7Fu;
+	desc[5] &= 0xBFu;
+	/* TXINFO: length, 802.11 frame (bit 19), QSEL 2 (EDCA). */
+	desc[15] = 4u;
+	desc[14] = (uint8_t)((desc[14] & 0xCFu) | 8u);
+	store_le16(desc + 12, (uint16_t)total);
+	dma_barrier();
+
+	state->idx_cmd = (uint8_t)((slot + 1u) & 1u);
+	FCE_CPU_CMD_IDX8 = state->idx_cmd;
+	state->cpu_tx_queued++;
+	return 0;
 }
 
 __attribute__((noinline))
@@ -216,21 +368,47 @@ static uint32_t run_command_body(struct mt7601u_runtime *runtime,
 		uint32_t operation;
 		uint32_t value;
 
-		if (length != 8u)
+		/* IMILAB accepts any length from 4 up, then reads the value
+		 * word regardless. Take only the value bytes actually sent;
+		 * the rest read as zero instead of a previous command's. */
+		if (length < 4u)
 			return 1u;
 		operation = load_le32(payload);
-		value = load_le32(payload + 4);
+		value = 0u;
+		for (i = 4u; i < length && i < 8u; i++)
+			value |= (uint32_t)payload[i] << ((i - 4u) * 8u);
 		if (operation == Q_SELECT) {
 			state->qsel = (uint8_t)value;
 			if (state->qsel >= 2u)
 				state->qsel = 0;
+		} else if (operation == POWER_SAVE_MODE) {
+			/* IMILAB stores 0 as 1 and anything from 4 up as 5. */
+			value &= 0xfu;
+			mt7601u_power_set_mode((uint8_t)(value == 0u ? 1u :
+					value < 4u ? value : 5u));
+		} else if (operation == TXQ_WATERMARK) {
+			state->txq_high = (uint8_t)(value >> 16);
+			state->txq_low = (uint8_t)value;
+			state->txq_enable = (uint8_t)(value >> 31);
+		} else if (operation == PBF_INT_REPORT) {
+			state->pbf_report = (uint8_t)(value & 1u);
+		} else if (operation == CMD_DEBUG_LEVEL) {
+			/* IMILAB cmd_fun_set_op (ILM 0x223c) keeps the low
+			 * nibble and saturates it at 3. */
+			value &= 0xfu;
+			state->cmd_debug = (uint8_t)(value < 4u ? value : 3u);
+		} else if (operation == FIRMWARE_VERSION) {
+			/* IMILAB returns its release ID here, in the payload
+			 * the response echoes. Report this image's identity,
+			 * which the verbose banner also prints. */
+			store_le32(payload, MT7601U_FW_IDENTITY);
 		} else if (operation == ATOMIC_TSSI_SETTING) {
 			return mt7601u_tssi_kick(value) ? 1u : 0u;
 		} else if (operation == 8u) {
 			state->bw_filter_mode = (uint8_t)value & 1u;
-		} else {
-			return 1u;
 		}
+		/* IMILAB cmd_fun_set_op reports success for any other
+		 * function, with no effect. */
 		return 0u;
 	}
 
@@ -304,10 +482,16 @@ static uint32_t run_command_body(struct mt7601u_runtime *runtime,
 	if (command == CMD_LED_MODE_OP) {
 		if (length != 8u && length != 16u)
 			return 1u;
-		for (i = 0; i < length; i += 8u)
+		for (i = 0; i < length; i += 8u) {
+			/* IMILAB cmd_led_mode (ILM 0x16b4) logs each entry
+			 * before deciding whether it applies. */
+			mt7601u_log_printf("LedNo:%d, LedCtrl:%d \n",
+					   load_le32(payload + i),
+					   load_le32(payload + i + 4u));
 			if (!mt7601u_led_mode_valid(load_le32(payload + i),
 						    load_le32(payload + i + 4u)))
 				return 1u;
+		}
 		for (i = 0; i < length; i += 8u)
 			mt7601u_led_set_mode(load_le32(payload + i),
 					    load_le32(payload + i + 4u));
@@ -315,6 +499,8 @@ static uint32_t run_command_body(struct mt7601u_runtime *runtime,
 	}
 	if (command == CMD_WOW_CONFIG || command == CMD_WOW_FEATURE)
 		return mt7601u_wow_command(command, payload, length);
+	if (command == CMD_POWER_SAVING_OP)
+		return mt7601u_power_command(payload, length);
 	/* Bound repeated input-dependent output. Log only metadata. */
 	if (state->unknown_reports < 8u) {
 		state->unknown_reports++;
@@ -329,9 +515,9 @@ static uint32_t run_command(struct mt7601u_runtime *runtime,
 {
 	struct mt7601u_rf_bbp_ports ports;
 	uint32_t status;
-	int borrowed = length == 8u &&
-		(command == CMD_CALIBRATION_OP ||
-		 (command == CMD_FUN_SET_OP && load_le32(payload) == 5u));
+	int borrowed = (command == CMD_CALIBRATION_OP && length == 8u) ||
+		(command == CMD_FUN_SET_OP && length >= 4u &&
+		 load_le32(payload) == ATOMIC_TSSI_SETTING);
 	/* EP0 and FCE execute under the foreground GIE exclusion. A Linux
 	 * direct CSR read or halfword pair can straddle this command boundary;
 	 * restore its real completed controller word after calibration. */
@@ -377,6 +563,14 @@ static void service_command(struct mt7601u_runtime *runtime,
 		status = 1u;
 	} else {
 		command = mt7601u_txinfo_command_id(txinfo);
+		/* IMILAB cmd_dispatch (ILM 0x2348) traces every command while
+		 * FUN_SET CMD_DEBUG_LEVEL is nonzero. */
+		if (state->cmd_debug != 0u) {
+			mt7601u_log_printf("CmdInfo.Reg = %x, Length =%d \n",
+					   txinfo, length);
+			mt7601u_log_printf("CmdInfo.Field.Cmd_Type = %d\n",
+					   command);
+		}
 		status = run_command(runtime, command, payload, length);
 	}
 		send_command_response(runtime, txinfo, status, payload, length);
@@ -407,5 +601,7 @@ void mt7601u_fce_service(struct mt7601u_runtime *runtime)
 		state->idx_tx0 = consumer;
 		producer = FCE_TX0_CPU_IDX8 & 1u;
 	}
+	/* After the commands, so their responses get the ring first. */
+	send_events(state);
 	mt7601u_packet_receive(runtime);
 }

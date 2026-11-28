@@ -39,6 +39,10 @@ state is not uploaded.
 | `target_firmware/mt7601u.bin` | Binary calibration and runtime event records |
 | `target_firmware/mt7601u-verbose.bin` | Human-readable calibration and IMILAB-derived messages |
 
+Both images include in-firmware WPA/RSN group rekey during WoW (EAPOL group
+messages 1 and 2, with native HMAC-MD5/SHA1, AES key unwrap and RC4). C code
+uses the mixed 16/32-bit NDS32 encoding; the assembly vectors stay 32-bit.
+
 The build produces matching ELF and map files and checks placement, firmware
 format, and stack bounds. `make check` also exercises the command dispatcher,
 key-table diagnostic redaction, and both log formats. `make clean` removes

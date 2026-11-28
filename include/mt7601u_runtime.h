@@ -101,6 +101,7 @@ MT7601U_CHECK_DMA_OFFSET(cmd_resp);
 MT7601U_CHECK_DMA_OFFSET(tx0_payload);
 MT7601U_CHECK_DMA_OFFSET(tx1_payload);
 MT7601U_CHECK_DMA_OFFSET(response_payload);
+MT7601U_CHECK_DMA_OFFSET(cpu_tx_payload);
 #undef MT7601U_CHECK_DMA_OFFSET
 
 enum mt7601u_host_operation {
@@ -147,6 +148,11 @@ void mt7601u_usb_dispatch_interrupt(struct mt7601u_runtime *runtime);
 uint32_t mt7601u_usb_record_interrupt(void);
 void mt7601u_usb_ep0_service(struct mt7601u_runtime *runtime);
 void mt7601u_fce_service(struct mt7601u_runtime *runtime);
+/* Queue one MCU-originated 802.11 frame on the CPU TX ring of the attached
+ * FCE state. txwi_phy is TXWI byte 3 (0 = CCK, 0x40 = OFDM). 0 = queued. */
+void mt7601u_cpu_tx_attach(struct mt7601u_fce_state *state);
+int mt7601u_cpu_tx(const uint8_t *frame, uint32_t length, uint8_t wcid,
+		uint8_t txwi_phy);
 
 /* Host register access backend.  Call begin once per host operation, then
  * use a width-specific accessor. Unsupported address/width combinations are
@@ -164,6 +170,16 @@ int mt7601u_host_write16(struct mt7601u_runtime *runtime,
 int mt7601u_host_write32(struct mt7601u_runtime *runtime,
 		uint32_t address, uint32_t value);
 int mt7601u_host_address_valid(uint32_t address, uint8_t width);
+
+/* Zero-initialized state that does not fit in .bss below the IQ trace;
+ * station.ld places it before the log ring. CPU-only: never DMA storage,
+ * and outside every host-readable window. */
+#define MT7601U_LATE_BSS __attribute__((section(".late_bss")))
+/* The same for the 252-byte hole after the IQ trace (0xc804-0xc8ff). */
+#define MT7601U_GAP_BSS __attribute__((section(".gap_bss")))
+
+/* Image identity published in COM_REG1 once running ("INDP"). */
+#define MT7601U_FW_IDENTITY	0x494E4450u
 
 /* COM_REG0/1 runtime contract. COM_REG1 bit 31 during host FCE upload is
  * hardware completion; this function publishes only the image identity. */

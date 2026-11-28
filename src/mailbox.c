@@ -13,7 +13,7 @@ int mt7601u_mailbox_publish_running(struct mt7601u_runtime *runtime)
 	    !runtime->usb_ep0_reads)
 		return 0;
 
-	WLAN_COM_REG1 = 0x494E4450u; /* "INDP" */
+	WLAN_COM_REG1 = MT7601U_FW_IDENTITY;
 	WLAN_COM_REG0 = 1u;
 	runtime->stage_mask |= MT7601U_STAGE_ALIVE;
 	mt7601u_log_event(MT_EVENT_FIRMWARE_READY, 1u, runtime->usb_ep0_reads);

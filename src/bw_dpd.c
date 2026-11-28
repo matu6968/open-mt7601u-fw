@@ -25,7 +25,7 @@ struct context {
  uint32_t mac, aux, bypass, setting;
 };
 /* Foreground commands are serialized. Keep the rollback table off the IRQ stack. */
-static struct context saved;
+static struct context saved MT7601U_LATE_BSS;
 static void error(uint32_t *first,uint32_t next) { if(!*first) *first=next; }
 static int32_t signed32(uint32_t x) { return x<=0x7fffffffu?(int32_t)x:-1-(int32_t)~x; }
 static void delay(unsigned groups) { unsigned i,j; for(i=0;i<groups;i++) for(j=0;j<7;j++) __asm__ volatile("nop"); }

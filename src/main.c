@@ -4,6 +4,7 @@
 #include "mt7601u_efuse.h"
 #include "mt7601u_rf_bbp.h"
 #include "mt7601u_iq_calibration.h"
+#include "mt7601u_power.h"
 #ifdef __NDS32__
 #include <nds32_intrinsic.h>
 #endif
@@ -22,7 +23,7 @@
 /* The station layout keeps runtime state in ILM. BootROM owns the DLM
  * workspace during firmware upload. */
 struct mt7601u_runtime runtime __attribute__((aligned(8)));
-static struct mt7601u_efuse_snapshot efuse_snapshot;
+static struct mt7601u_efuse_snapshot efuse_snapshot MT7601U_LATE_BSS;
 
 /* Written before the exception handler parks. */
 volatile uint32_t mt7601u_trap_code;
@@ -34,14 +35,29 @@ volatile uint32_t mt7601u_trap_cause;
 volatile uint32_t independent_interrupt_sp;
 extern void independent_enter_task(void);
 
+#if INDEPENDENT_LOGGING
+/* IMILAB FUN_6ab4 prints "+++ MCU ISR" for a SYS source with no handler.
+ * The IRQ only latches it; the foreground loop owns the log ring. */
+static volatile uint32_t unhandled_irq_events;
+static volatile uint32_t unhandled_irq_status;
+#endif
+
 extern uint32_t __bss_start;
 extern uint32_t __bss_end;
+extern uint32_t __late_bss_start;
+extern uint32_t __late_bss_end;
+extern uint32_t __gap_bss_start;
+extern uint32_t __gap_bss_end;
 
 static void clear_bss(void)
 {
 	volatile uint32_t *word;
 
 	for (word = &__bss_start; word < &__bss_end; word++)
+		*word = 0;
+	for (word = &__late_bss_start; word < &__late_bss_end; word++)
+		*word = 0;
+	for (word = &__gap_bss_start; word < &__gap_bss_end; word++)
 		*word = 0;
 }
 
@@ -69,6 +85,9 @@ void independent_entry(void)
 	uint32_t stall_reports = 0u;
 	uint32_t reported_suspends = 0u;
 	uint32_t reported_resets = 0u;
+#if INDEPENDENT_LOGGING
+	uint32_t reported_unhandled = 0u;
+#endif
 
 	clear_bss();
 	/* runtime lives in NOLOAD .bss; restore its former initial fault marker. */
@@ -112,6 +131,8 @@ void independent_entry(void)
 	/* This is the stock post-initialization boundary: vectors, USB banks,
 	 * rings, and scheduler-visible state are ready before USB IRQs can fire. */
 	mt7601u_log_printf("independent: ready %08x\n", runtime.stage_mask);
+	/* IMILAB start_kernel prints this just before entering its scheduler. */
+	mt7601u_log_printf("Start Kernel\n");
 	/* Stock reset runs at PSW=0xA (INTL=1), but start_kernel enters a
 	 * synthetic task frame via IRET: FUN_6654 initializes IPSW=0x8 and
 	 * FUN_6558 enables GIE at task level. Our direct C entry needs the same
@@ -136,7 +157,16 @@ void independent_entry(void)
 			mt7601u_log_event(MT_EVENT_USB_RESUME, resets - reported_resets, 0u);
 			reported_resets = resets;
 		}
+#if INDEPENDENT_LOGGING
+		if (unhandled_irq_events != reported_unhandled) {
+			reported_unhandled = unhandled_irq_events;
+			mt7601u_log_printf("+++ MCU ISR: 0x%x \n", unhandled_irq_status);
+		}
+#endif
 		mt7601u_usb_irq(&runtime);
+		/* Requested sleeps and sleep during USB suspend, at task level
+		 * with GIE enabled so an interrupt can end the standby. */
+		mt7601u_power_service();
 		/* Allow the USB engine/interrupt route to settle between masked
 		 * foreground transactions. Pacing only the diagnostic idle-budget
 		 * boundary leaves millions of consecutive MMIO-heavy iterations. */
@@ -175,8 +205,19 @@ void independent_entry(void)
 void independent_interrupt_dispatch(void)
 {
 	uint32_t pending = mt7601u_usb_record_interrupt();
+	/* Wake sources used while asleep, then USB. */
+	uint32_t handled = mt7601u_power_irq(pending);
+
 	/* Like stock's source dispatcher, qualify USB events with SYS source 2.
 	 * USB+0x630 also reads back acknowledgements after the source clears. */
 	if ((pending & 4u) != 0u)
 		mt7601u_usb_dispatch_interrupt(&runtime);
+#if INDEPENDENT_LOGGING
+	else if (handled == 0u) {
+		unhandled_irq_status = pending;
+		unhandled_irq_events++;
+	}
+#else
+	(void)handled;
+#endif
 }

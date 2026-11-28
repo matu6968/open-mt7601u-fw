@@ -50,7 +50,9 @@ def main():
             assert data.endswith(descriptors + struct.pack('<4sIHH', b'Vers', 0xb1, build, version))
             assert data[32:] == region_image(elf.read_bytes(), ILM_BASE, ILM_LIMIT)
             for marker in (b'BSP Init done.', b'Suspend!', b'ResumeIRQ',
-                           b'Unknown command:', b'Firmware ready:'):
+                           b'Unknown command:', b'Firmware ready:',
+                           b'CPU clock:', b'Tick/Hz:', b'WLAN Setting',
+                           b'Start Kernel', b'+++ MCU ISR', b'LedNo:'):
                 assert (marker in data) == bool(verbose)
     print('Production image, command, redaction, and log checks passed')
 

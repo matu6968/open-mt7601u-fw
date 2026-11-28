@@ -46,8 +46,13 @@
  * stock FUN_43fc initialization. */
 #define MT7601U_FCE_RING_ENTRIES 2u
 #define MT7601U_FCE_DESC_BYTES 16u
-#define MT7601U_FCE_CMD_BYTES 1024u
 #define MT7601U_FCE_TX0_BYTES 200u
+/* A response echoes at most a TX0 payload; keep the 8 bytes of headroom
+ * the response length check has always reserved. */
+#define MT7601U_FCE_RESP_BYTES (MT7601U_FCE_TX0_BYTES + 8u)
+/* MCU-originated frame: 20-byte TXWI plus the largest frame the firmware
+ * sends, a 131-byte EAPOL group message 2, padded to 4 bytes. */
+#define MT7601U_FCE_CPU_TX_BYTES 152u
 #define MT7601U_FCE_TX1_BYTES 0x640u
 
 struct mt7601u_fce_ring {
@@ -60,9 +65,10 @@ struct mt7601u_fce_state {
 	struct mt7601u_fce_ring tx1;
 	struct mt7601u_fce_ring cpu_cmd;
 	struct mt7601u_fce_ring cmd_resp;
-	uint8_t tx0_payload[MT7601U_FCE_RING_ENTRIES][MT7601U_FCE_CMD_BYTES];
+	uint8_t tx0_payload[MT7601U_FCE_RING_ENTRIES][MT7601U_FCE_TX0_BYTES];
 	uint8_t tx1_payload[MT7601U_FCE_RING_ENTRIES][MT7601U_FCE_TX1_BYTES];
-	uint8_t response_payload[MT7601U_FCE_RING_ENTRIES][MT7601U_FCE_CMD_BYTES];
+	uint8_t response_payload[MT7601U_FCE_RING_ENTRIES][MT7601U_FCE_RESP_BYTES];
+	uint8_t cpu_tx_payload[MT7601U_FCE_CPU_TX_BYTES];
 	uint8_t idx_tx0;
 	uint8_t idx_tx1;
 	uint8_t idx_cmd;
@@ -78,6 +84,23 @@ struct mt7601u_fce_state {
 	uint8_t qsel;
 	uint8_t bw_filter_mode;
 	uint8_t unknown_reports;
+	/* FUN_SET CMD_DEBUG_LEVEL, 0..3. */
+	uint8_t cmd_debug;
+	/* FUN_SET TXQ_WATERMARK and its hysteresis state. */
+	uint8_t txq_enable;
+	uint8_t txq_high;
+	uint8_t txq_low;
+	uint8_t txq_high_sent;
+	uint8_t txq_low_sent;
+	/* CPU TX ring: frames queued and reclaimed (IMILAB 0xa8/0xa4). */
+	uint8_t cpu_tx_queued;
+	uint8_t cpu_tx_done;
+	/* Pending event level and copies left to send (3..0; zero at boot). */
+	uint8_t txq_event;
+	uint8_t txq_left;
+	/* FUN_SET PBF_INT_REPORT and acknowledged bits not yet reported. */
+	uint8_t pbf_report;
+	uint8_t pbf_pending;
 };
 
 #define MT7601U_FCE_CPU_CMD_BASE 0x0980u

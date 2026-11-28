@@ -31,7 +31,28 @@ enum mt7601u_mcu_cmd {
 
 enum mt7601u_mcu_function {
 	Q_SELECT = 1,
+	/* Sleep mode for the power-saving entry path. */
+	POWER_SAVE_MODE = 3,
+	/* Command trace level 0..3; any nonzero level logs each command. */
+	CMD_DEBUG_LEVEL = 4,
 	ATOMIC_TSSI_SETTING = 5,
+	/* TX queue 2 page-count watermarks: bit 31 enable, bits 23:16 high,
+	 * bits 7:0 low. Crossings are reported as MCU_EVENT_TXQ_WATERMARK. */
+	TXQ_WATERMARK = 6,
+	/* Replaces payload word 0 with the firmware identity. */
+	FIRMWARE_VERSION = 7,
+	/* Bit 0 reports PBF_INT_STA bits as MCU_EVENT_PBF_INT. */
+	PBF_INT_REPORT = 9,
+};
+
+/* Self-generated MCU-to-host events, carried in the RX FCE info event-type
+ * field of a command-response packet with bit 15 (SELF_GEN) set. */
+enum mt7601u_mcu_event {
+	/* Payload word: 1 when the high watermark is reached, 0 at the low. */
+	MCU_EVENT_TXQ_WATERMARK = 8,
+	/* Payload word: bit 2 = PBF_INT_STA bit 7, bit 1 = bit 16,
+	 * bit 0 = bit 17. */
+	MCU_EVENT_PBF_INT = 9,
 };
 
 enum mt7601u_mcu_calibrate {

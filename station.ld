@@ -49,6 +49,7 @@ SECTIONS
 		. = ALIGN(4);
 		BYTE(0x56); BYTE(0x65); BYTE(0x72); BYTE(0x73); /* Vers */
 		LONG(0xb1); /* Constant observed in vendor version records. */
+		__fw_version = .; /* Read by the verbose banner. */
 		SHORT(0x0001); /* Open firmware build. */
 		SHORT(0x0001); /* Open firmware version. */
 	} > ILM
@@ -67,11 +68,31 @@ SECTIONS
 	/* Host-readable (EP0 memory read) trace and packet evidence keep their
 	 * addresses.  Both are zeroed at boot instead of uploaded. */
 	.iqtrace 0x0000c000 (NOLOAD) : { . += 0x804; } > ILM
+
+	/* CPU-only state placed by MT7601U_GAP_BSS, between the IQ trace and
+	 * the packet evidence. Outside every host-readable window. */
+	.gapbss 0x0000c804 (NOLOAD) : {
+		__gap_bss_start = .;
+		*(.gap_bss .gap_bss.*)
+		. = ALIGN(4);
+		__gap_bss_end = .;
+	} > ILM
 	.packetdiagnostics 0x0000c900 (NOLOAD) : { . += 0xc0; } > ILM
+
+	/* CPU-only runtime state placed by MT7601U_LATE_BSS, in the gap between
+	 * the packet evidence and the log ring. Cleared at boot with .bss. */
+	.latebss 0x0000c9c0 (NOLOAD) : {
+		__late_bss_start = .;
+		*(.late_bss .late_bss.*)
+		. = ALIGN(4);
+		__late_bss_end = .;
+	} > ILM
 
 	ASSERT((runtime & 7) == 0, "runtime DMA storage is not doubleword-aligned")
 	ASSERT(__ilm_end <= 0xc000, "firmware image overlaps the IQ trace")
 	ASSERT(__bss_end <= 0xc000, "runtime state overlaps the IQ trace")
+	ASSERT(__late_bss_end <= 0xd000, "late runtime state overlaps the log ring")
+	ASSERT(__gap_bss_end <= 0xc900, "gap runtime state overlaps the packet evidence")
 	ASSERT(__ilm_end <= 0xd000, "firmware overlaps the log ring")
 	__dlm_end = .;
 	/* Stay below the BootROM-owned descriptor/IRQ region at 0xfc00. */

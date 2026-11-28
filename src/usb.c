@@ -1,5 +1,6 @@
 #include "mt7601u_runtime.h"
 #include "mt7601u_wow.h"
+#include "mt7601u_power.h"
 #include "mt7601u_iq_calibration.h"
 #include "mt7601u_log_ring.h"
 #include "mt7601u_usb_desc.h"
@@ -33,6 +34,10 @@
 
 /* wValue the driver uses when it hands the firmware its IVB (mcu.c:387). */
 #define USB_DEV_MODE_SET_IVB	0x12u
+/* wValue of mt7601u_vendor_reset() (MT_VEND_DEV_MODE_RESET). */
+#define USB_DEV_MODE_RESET	0x01u
+/* DEV_MODE wValue 2: reset into the boot source with USB held. */
+#define USB_DEV_MODE_HOLD_RESET	0x02u
 /* Largest payload any vendor request moves (FUN_4cc8 caps at 0x40 anyway). */
 #define USB_EP0_MAX_XFER	0x40u
 /* Bounded wait for an OUT data stage.  The stock firmware spins here without
@@ -719,6 +724,76 @@ static void usb_ep0_return(uint32_t saved_psw)
 	usb_ep0_restore_gie(saved_psw);
 }
 
+/* Stock fce_reset_goto_rom (Imilab ILM 0x5e04), MT_VEND_DEV_MODE case
+ * wValue 1 (0x5f58..0x6034): quiesce FCE, pulse its reset, then select the
+ * boot source from the strap in SYS+0x200 and reset the CPU through
+ * SYS+0x20C. Branch 0 uses the same SYS+0x204/0x20C writes as BootROM's
+ * own IVB handoff (start the loaded image); branches 1 and 2 ("goto ROM",
+ * "goto Flash->ROM") clear SYS+0x204 bit 0 and select boot source 1,
+ * branch 3 selects 5. The reset takes effect after the handler returns, as
+ * in stock, which falls through to its EP0 completion and returns. */
+static void mt7601u_usb_goto_rom(void)
+{
+	uint32_t ctl, sel;
+	uint32_t mode;
+
+	FCE_PDMA_GLOBAL_CONF = 0u;
+	FCE_PSE_CTRL = 0u;
+
+	ctl = SYS_REG(0x20Cu);
+	SYS_REG(0x20Cu) = ctl | 0x10u;
+	mt7601u_log_printf("reset FCE\n");
+	usb_phy_delay(7u);
+	SYS_REG(0x20Cu) = ctl & ~0x10u;
+
+	mode = SYS_BOOT_STRAP & 3u;
+	if (mode == 0u) {
+		SYS_REG(0x204u) |= 1u;
+		sel = SYS_REG(0x204u) & 0xFF0FFFFFu;
+	} else {
+		if (mode == 1u)
+			mt7601u_log_printf("goto ROM\n");
+		else if (mode == 2u)
+			mt7601u_log_printf("goto Flash->ROM\n");
+		SYS_REG(0x204u) &= ~1u;
+		SYS_REG(0x204u) &= 0xFF0FFFFFu;
+		sel = SYS_REG(0x204u) | (mode == 3u ? 0x00500000u : 0x00100000u);
+	}
+	SYS_REG(0x204u) = sel;
+	SYS_REG(0x20Cu) |= 0x300u;
+}
+
+/* Stock fce_reset_goto_rom (Imilab ILM 0x5e04), MT_VEND_DEV_MODE case
+ * wValue 2 (0x6076), which calls 0x4b54: hold USB+0x68C bit 6 for four
+ * 255 x 255 delay loops, as BootROM does around its own handoff (0x1002bc),
+ * then reset into the strapped boot source. Unlike wValue 1 there is no FCE
+ * reset, and straps 2 and 3 leave the image running after the pulse. Strap
+ * 0 restarts the loaded image, strap 1 selects boot source 1; the reset takes
+ * effect after the handler returns. */
+static void mt7601u_usb_hold_reset(void)
+{
+	uint32_t strap = SYS_BOOT_STRAP & 3u;
+	uint32_t sel;
+	unsigned i;
+
+	USB_CTRL_168C |= 0x40u;
+	for (i = 0; i < 4u; i++)
+		usb_phy_delay(255u * 255u);
+	USB_CTRL_168C &= ~0x40u;
+	if (strap == 0u) {
+		SYS_REG(0x204u) |= 1u;
+		sel = SYS_REG(0x204u) & 0xFF0FFFFFu;
+	} else if (strap == 1u) {
+		SYS_REG(0x204u) &= ~1u;
+		SYS_REG(0x204u) &= 0xFF0FFFFFu;
+		sel = SYS_REG(0x204u) | 0x00100000u;
+	} else {
+		return;
+	}
+	SYS_REG(0x204u) = sel;
+	SYS_REG(0x20Cu) |= 0x300u;
+}
+
 void mt7601u_usb_ep0_service(struct mt7601u_runtime *runtime)
 {
 	uint32_t saved_psw = usb_ep0_save_and_disable_gie();
@@ -928,6 +1003,25 @@ void mt7601u_usb_ep0_service(struct mt7601u_runtime *runtime)
 	 * able to take the payload off the control endpoint or the firmware
 	 * never receives its own vectors. */
 	if (request == USB_REQ_DEV_MODE && (request_type & USB_DIR_IN) == 0u) {
+		if (value == USB_DEV_MODE_RESET && length == 0u) {
+			/* Stock completes the status stage before it resets, so
+			 * the host sees the request succeed. */
+			usb_ep0_complete();
+			runtime->usb_ep0_writes++;
+			mt7601u_usb_goto_rom();
+			usb_ep0_complete();
+			usb_ep0_return(saved_psw);
+			return;
+		}
+		if (value == USB_DEV_MODE_HOLD_RESET && length == 0u) {
+			/* As wValue 1: complete the status stage first. */
+			usb_ep0_complete();
+			runtime->usb_ep0_writes++;
+			mt7601u_usb_hold_reset();
+			usb_ep0_complete();
+			usb_ep0_return(saved_psw);
+			return;
+		}
 		if (value == USB_DEV_MODE_SET_IVB && length != 0u) {
 			uint32_t count = usb_ep0_wait_out_data(USB_EP0_OUT_SPIN);
 
@@ -1142,13 +1236,14 @@ static void __attribute__((unused)) mt7601u_usb_resume_reset(void)
 	USB_CMD_630 = 0x3Fu;
 }
 
-/* FUN_5904 is the stock suspend path. The diagnostic call and scheduler flag
- * are omitted; dispatch still applies the USB/SYS side effects from the same
- * interrupt snapshot used for setup, reset, and endpoint-map events. */
+/* FUN_5904 is the stock suspend path. The diagnostic call is omitted and
+ * the scheduler flag lives in power.c; dispatch still applies the USB/SYS side effects from the same
+ * interrupt snapshot used for setup, reset, and endpoint-map events. The
+ * branch is WoW feature 5 (IMILAB 0xfc01), set only by the host. */
 static void __attribute__((unused)) mt7601u_usb_suspend(void)
 {
 	USB_REG(0x630) = 8u;
-	if (usb_phy_inverted == 0u) {
+	if (!mt7601u_wow_usb_hold()) {
 		SYS_REG(0x258) |= 0x80000000u;
 	} else {
 		USB_CTRL_168C |= 0x40u;
@@ -1378,11 +1473,13 @@ void mt7601u_usb_dispatch_interrupt(struct mt7601u_runtime *runtime)
 	if ((event_status & 8u) != 0u) {
 		mt7601u_usb_suspend();
 		mt7601u_wow_suspend();
+		mt7601u_power_usb_suspend();
 		runtime->usb_suspend_events++;
 	}
 	if ((event_status & 0x10u) != 0u) {
 		mt7601u_usb_resume_reset();
 		mt7601u_wow_reset();
+		mt7601u_power_usb_resume();
 		runtime->usb_reset_events++;
 		runtime->usb_configuration = 0u;
 	}
