@@ -3,10 +3,10 @@
 The standalone source and offline checks are available. Both candidate
 images carried live 2.4 GHz WPA2-PSK/CCMP traffic on the same phone hotspot.
 The [2026-12-08 hardware series](#hardware-series-2026-12-08) covers the
-release gate for the images from commit `6449248`, with an OpenWrt access point
-in place of the phone hotspot. Those images fail system suspend. Fixed images
-pass it ([suspend failure](#suspend-failure-fixed)), but the rest of the series
-has not been repeated on them.
+release gate for the firmware in commit `15edcae`, with an OpenWrt access point
+in place of the phone hotspot. Every test that was run passed, on the first
+attempt. The same firmware also [survives suspend](#suspend-failure-fixed),
+which commit `6449248` and earlier power-saving builds did not.
 
 The hardware series uses unmodified IMILAB as a control against the same
 phone and LAN traffic peer. Each candidate needs three clean cold starts
@@ -141,14 +141,15 @@ station-mode peer was a TP-Link TL-WR802N v2 running OpenWrt 19.07-SNAPSHOT
 namespace except where NetworkManager is named, so test traffic crossed the
 air. Unmodified IMILAB firmware was the control.
 
-The images come from commit `6449248` with GCC 16.2.1, binutils 2.47 and LTO.
-A clean export of that commit reproduces them byte for byte with
-`SOURCE_DATE_EPOCH=1796725305`.
+The firmware sources are those of commit `15edcae`, built with GCC 16.2.1,
+binutils 2.47 and LTO. A clean export reproduces the quiet image byte for byte
+with `SOURCE_DATE_EPOCH=1796755644`. The verbose image then differs in one byte,
+the hour in its build-time banner.
 
 | Image | Bytes | SHA-256 |
 | --- | --- | --- |
-| Quiet | 35,412 | `1beabd9518b70b05604b0ae76a96b2a4c0cb569d79d718e8cfabfb44c5864e66` |
-| Verbose | 40,692 | `19d1e08462270f95330941af5d877268d828edcd310b2525e8486333e91ad77a` |
+| Quiet | 35,612 | `cda15e8e706a81b98cd5e4ba05d05f930245b8be2b818441ea66ccec59b2ab4a` |
+| Verbose | 41,148 | `5c5aacbd416bc944e0aa43abb785447376b5b6fd0f728e533677e57227e5dc1d` |
 | IMILAB control | 52,168 | `12eb2478002d9f00c2ce948c9ed3d0ec9bf957c603035bcc092af17d49b9b6c4` |
 
 A flow passes at 3.75 Mbps or more (no rate limit applies to TKIP and WEP), a
@@ -157,25 +158,29 @@ receives at least 80% of broadcasts. Rates are in Mbps.
 
 | Test | Quiet | Verbose | IMILAB |
 | --- | --- | --- | --- |
-| 3 cold starts, TCP upload | 16.3 to 29.4 | 16.8 to 17.4 | 19.0 to 37.3 |
-| 3 cold starts, TCP download | 40.6 to 41.5 | 42.8 to 43.6 | 41.4 to 47.9 |
+| 3 cold starts, TCP upload | 16.2 to 19.3 | 18.4 to 21.1 | 19.8 to 22.4 |
+| 3 cold starts, TCP download | 37.9 to 41.9 | 43.1 to 45.4 | 39.0 to 39.9 |
 | 3 cold starts, UDP at 5 Mbps, both ways | 5.0 | 5.0 | 5.0 |
 | Supplicant reconnect, interface cycle, USB reset | Pass | Pass | Pass |
-| 3 AP reboots under NetworkManager, seconds from loss to ping | 53.8 to 55.8 | 52.7 to 55.7 | 54.8 to 55.8 |
-| 15 min soak, card upload / download | 22.8 / 43.8 | 18.6 / 43.9 | 23.6 / 42.7 |
+| 3 AP reboots under NetworkManager, seconds from loss to ping | 53.7 to 55.8 | 53.8 to 55.8 | 53.8 to 55.8 |
+| 15 min soak, card upload / download | 15.3 / 39.4 | 15.8 / 41.2 | 16.7 / 43.4 |
 | Group key renewals during soak | 15 | 15 | 15 |
-| Broadcasts received during soak | 858 of 916 | 859 of 916 | 864 of 916 |
+| Broadcasts received during soak | 874 of 917 | 842 of 916 | 866 of 916 |
 | 10 min idle, pings | 60 of 60 | 60 of 60 | 60 of 60 |
-| WPA-TKIP, WPA2-TKIP, WEP40, WEP104, upload | 19.9 to 22.3 | 11.5 to 12.0 | 12.7 to 14.1 |
-| Same four ciphers, download | 3.8 | 3.5 to 3.6 | 3.6 to 3.8 |
-| AP mode 15 min soak, card send / receive | 21.6 / 41.0 | 22.4 / 40.6 | 19.7 / 32.1 |
-| AP mode, 5 client reconnects, seconds | 4.6 to 4.9 | 4.6 to 7.7 | 4.6 to 4.9 |
-| AP mode, 2 AP restarts, seconds | 1.0 | 1.0 | 1.0 |
+| WPA-TKIP, WPA2-TKIP, WEP40, WEP104, upload | 12.4 to 12.9 | 11.3 to 12.5 | 10.3 to 12.2 |
+| Same four ciphers, download | 3.8 to 3.9 | 3.5 to 3.8 | 3.5 to 3.8 |
+| AP mode 15 min soak, card send / receive | 19.0 / 37.1 | 22.3 / 33.6 | 21.8 / 35.8 |
+| AP mode, 5 client reconnects, seconds | 4.6 to 12.0 | 4.5 to 4.9 | 4.6 to 7.7 |
+| AP mode, 2 AP restarts, seconds | 0.9 to 1.0 | 1.1 to 3.9 | 1.0 to 1.1 |
+
+Two of the quiet image's AP-mode reconnects took 9.5 and 12.0 seconds. The
+client had associated again within 5 seconds each time, so the delay came
+after that; the cause was not identified.
 
 The last AP reboot of each image also moved the AP from channel 6 to 11. No
 one touched the adapter. AP mode used this repository's
 [driver patches](linux/README.md) (module SHA-256
-`82444a539bf57f042161e66a5a98861b3de23b1b4d3562b8dcc58ea31e28f3e5`), with the
+`894c135a8492e15fc128a305ea91c306701066328d10b8e448c88b5d9c36f03e`), with the
 OpenWrt router as the client.
 
 ### Hardware key use
@@ -194,29 +199,27 @@ broadcasts run:
 
 | CCMP, frames | Quiet | Verbose | IMILAB |
 | --- | --- | --- | --- |
-| Sent, encrypted by the MAC | 429 of 429 | 428 of 428 | 428 of 428 |
-| Unicast received, decrypted by the MAC | 430 of 430 | 430 of 430 | 433 of 433 |
-| Broadcast received, decrypted by the MAC | 75 of 75 | 78 of 78 | 78 of 78 |
+| Sent, encrypted by the MAC | 429 of 429 | 429 of 429 | 428 of 428 |
+| Unicast received, decrypted by the MAC | 432 of 432 | 440 of 440 | 430 of 430 |
+| Broadcast received, decrypted by the MAC | 79 of 79 | 74 of 74 | 76 of 76 |
 
 The CCMP run renewed the group key every 30 seconds, and the MAC decrypted
 broadcasts under both group key IDs. The TKIP and WEP runs sent 123 or 124
-frames each (114 for one control WEP104 run), with the same all-frames result.
+frames each, with the same all-frames result. The verbose WPA-TKIP run lost 9
+of 120 pings; the Ethernet link to the test router dropped during that run.
 
-### Soak attempts that did not pass
+### Earlier series
 
-The soak row shows the last run of each image, made back to back.
+The images from commit `6449248` passed the same tests earlier that day, apart
+from suspend, with some repeats:
 
-- Verbose, first run: one upload segment measured 3.61 Mbps and upload
+- Verbose soak, first run: one upload segment measured 3.61 Mbps and upload
   averaged 6.4 Mbps, with no disconnect. The cause was not identified. The
   repeat passed.
-- Quiet, first run: the test AP lost power. The adapter reassociated without
-  intervention.
-- Quiet, second run: the Ethernet cable to the AP was unplugged. The
-  transfers completed before that had passed.
+- Quiet soak, first two runs: the test AP lost power, then the Ethernet cable
+  to it was unplugged.
 
-Upload rates varied widely between runs for all three images. The verbose
-image was the slowest in the back-to-back soaks and the cipher tests, but not
-in AP mode.
+Upload rates varied widely between runs in both series, for all three images.
 
 ### Found and fixed
 
@@ -235,10 +238,10 @@ under NetworkManager:
 | Image | Result |
 | --- | --- |
 | IMILAB control | Pass, 20 of 20 pings after resume |
-| Verbose (`19d1e084`) | Fail: every USB vendor request returns `-71`, then `resume error -5` |
+| `6449248` verbose (`19d1e084`) | Fail: every USB vendor request returns `-71`, then `resume error -5` |
 | Older open build (`251cc2c4`) | Fail, same errors |
 
-The quiet image was not run. Real suspends with the older build showed the same
+The `6449248` quiet image was not run. Real suspends with the older build showed the same
 errors and left the host unusable, and one suspend with the verbose image
 locked it up. Suspending only the adapter's USB port did not reproduce the
 failure.
@@ -261,7 +264,7 @@ reset, reproduces the failure with the host awake:
 | Image | Result |
 | --- | --- |
 | IMILAB control | Pass, 2 of 2 cycles |
-| Verbose (`19d1e084`) | Fail in cycle 1, `-71` |
+| `6449248` verbose (`19d1e084`) | Fail in cycle 1, `-71` |
 | `cb7f355` with mode 5 put back (`8a0e05fa`) | Fail in cycle 1, `-71` |
 | Checking the bus before sleeping (`15ed90ec`) | Survived 2 of 2 cycles, but never slept |
 | Also seeing the suspend with WLAN disabled, verbose (`b263b8aa`) | Pass, 20 of 20 cycles, one mode 5 sleep in each |
@@ -283,8 +286,11 @@ Each time it was associated again 2 seconds after the resume and answered every
 ping (11 in all). The kernel logged no USB error, re-enumeration or firmware
 reload. The host counted 31 minutes of hardware sleep over the three.
 
+`b263b8aa` and `3aaacb97` are the images of the hardware series above except
+for their build timestamps.
+
 ### Not covered
-- Wake on WLAN was not run. The companion Linux patch does not send WoW config
+- Wake on WLAN, and so suspend with it on, was not run. The companion Linux patch does not send WoW config
   type 2 (the keys), so in-firmware group rekey cannot work with that driver.
 - Radio power saving: the in-tree driver does not advertise `SUPPORTS_PS`, so
   the idle result says nothing about it.
