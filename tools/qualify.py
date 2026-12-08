@@ -45,8 +45,9 @@ USBDEVFS_RESET = 0x5514
 MON_IOCT_RING_SIZE = 0x9204
 
 IMAGES = {
-    'quiet': QUAL / 'out' / 'mt7601u.bin',
-    'verbose': QUAL / 'out' / 'mt7601u-verbose.bin',
+    # What make builds; preflight refuses them if a source file is newer.
+    'quiet': ROOT / 'target_firmware' / 'mt7601u.bin',
+    'verbose': ROOT / 'target_firmware' / 'mt7601u-verbose.bin',
     'imilab': ROOT.parent.parent / 'blobs' / 'imilab-7601ufw.bin',
     # Built from 7c9191c, the commit before MCU power saving; for diagnosis only.
     'nopower': QUAL / 'bisect' / 'nopower-verbose.bin',
@@ -1775,6 +1776,12 @@ def source_hash():
     return digest.hexdigest()
 
 
+def build_is_stale(images):
+    """Whether make would rebuild any of these images."""
+    built = [str(IMAGES[i].relative_to(ROOT)) for i in images if i in ('quiet', 'verbose')]
+    return bool(built) and run(['make', '-q', '-C', str(ROOT), *built], check=False).returncode != 0
+
+
 def preflight(ctx):
     for tool in ('iw', 'ip', 'wpa_supplicant', 'wpa_cli', 'busybox', 'iperf3', 'hostapd',
                  'dnsmasq', 'rtcwake', 'systemctl', 'ssh', 'nmcli', 'journalctl'):
@@ -1782,7 +1789,15 @@ def preflight(ctx):
             raise SystemExit(f'missing host tool: {tool}')
     for image in ctx.args.images:
         if not IMAGES[image].is_file():
-            raise SystemExit(f'missing image: {IMAGES[image]}')
+            raise SystemExit(f'missing image: {IMAGES[image]}; if it is target_firmware, run: '
+                             'make all verbose')
+    if build_is_stale(ctx.args.images):
+        raise SystemExit('the firmware is older than its sources; run (without sudo): '
+                         'make all verbose')
+    for image in ctx.args.images:
+        data = IMAGES[image].read_bytes()
+        log(f'{image}: {IMAGES[image]}, built {data[16:28].decode("ascii", "replace")} UTC, '
+            f'SHA-256 {hashlib.sha256(data).hexdigest()[:8]}')
     if not REPO_KO.is_file():
         raise SystemExit(f'missing module: {REPO_KO}')
     if not usb_device():
