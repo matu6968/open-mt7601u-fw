@@ -140,6 +140,8 @@ static inline void mt7601u_publish_transport_diagnostics(
 }
 
 void mt7601u_boot_init(struct mt7601u_runtime *runtime);
+struct mt7601u_efuse_snapshot;
+void mt7601u_usb_descriptors_init(const struct mt7601u_efuse_snapshot *efuse);
 void mt7601u_usb_init(struct mt7601u_runtime *runtime);
 void mt7601u_fce_init(struct mt7601u_runtime *runtime);
 void mt7601u_dma_init(struct mt7601u_runtime *runtime);

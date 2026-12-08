@@ -38,4 +38,30 @@ static inline uint8_t mt7601u_usb_config_byte(const uint8_t *config,
 	return config[i];
 }
 
+/* Overlay the board's descriptor fields from the logical eFuse image, as
+ * IMILAB FUN_4d44 does, so that a later USB reset reads back what the host
+ * enumerated from BootROM. Applies only when the low nibble at 0x11 is 2.
+ * Fields that describe the layout of the configuration descriptor (total
+ * length, interface and endpoint counts) are not taken from eFuse: only the
+ * single WLAN interface below is implemented. bos may be null when eFuse
+ * block 0x20 was not read. */
+static inline void mt7601u_usb_apply_efuse(const uint8_t *eeprom,
+		uint8_t *device, uint8_t *config, uint8_t *bos)
+{
+	uint32_t i;
+
+	if ((eeprom[0x11] & 0x0fu) != 2u)
+		return;
+	device[2] = eeprom[0x10];		/* bcdUSB, low byte */
+	for (i = 0u; i < 6u; i++)		/* idVendor, idProduct, bcdDevice */
+		device[8u + i] = eeprom[0x12u + i];
+	for (i = 0u; i < 3u; i++)	/* iConfiguration, bmAttributes, bMaxPower */
+		config[6u + i] = eeprom[0x1bu + i];
+	config[17] = eeprom[0x1f];		/* iInterface */
+	if (bos != (uint8_t *)0) {
+		bos[8] = eeprom[0x22];		/* USB 2.0 extension attributes */
+		bos[9] = eeprom[0x23];
+	}
+}
+
 #endif

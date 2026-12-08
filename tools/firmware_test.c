@@ -289,6 +289,50 @@ static void assert_event(const struct mt7601u_runtime *runtime, unsigned slot,
 	assert(load_le32(runtime->fce.response_payload[slot] + 4) == 0u);
 }
 
+static void test_usb_efuse_descriptors(void)
+{
+	/* Defaults, and eFuse 0x10..0x2f of the sample dump in mt7601u_eeprom. */
+	const uint8_t device_default[18] = { 0x12, 0x01, 0x00, 0x02, 0, 0, 0, 0x40,
+		0x8f, 0x14, 0x01, 0x76, 0x01, 0x00, 1, 2, 3, 1 };
+	const uint8_t config_default[18] = { 9, 2, 0x4a, 0, 1, 1, 0, 0xa0, 0x50,
+		9, 4, 0, 0, 8, 0xff, 0xff, 0xff, 0 };
+	const uint8_t bos_default[12] = { 5, 0x0f, 0x0c, 0, 1, 7, 0x10, 2, 2, 0, 0, 0 };
+	const uint8_t sample[20] = { 0x01, 0x02, 0x8f, 0x14, 0x01, 0x76, 0x00, 0x00,
+		0x4a, 0x00, 0x01, 0x00, 0x80, 0x50, 0x08, 0x00, 0x03, 0x00, 0x02, 0x00 };
+	/* What BootROM reports for an adapter with these bytes. */
+	const uint8_t rom_device[18] = { 0x12, 0x01, 0x01, 0x02, 0, 0, 0, 0x40,
+		0x8f, 0x14, 0x01, 0x76, 0x00, 0x00, 1, 2, 3, 1 };
+	const uint8_t rom_config[18] = { 9, 2, 0x4a, 0, 1, 1, 0, 0x80, 0x50,
+		9, 4, 0, 0, 8, 0xff, 0xff, 0xff, 0 };
+	uint8_t eeprom[256] = { 0 }, device[18], config[18], bos[12];
+
+	memcpy(eeprom + 0x10, sample, sizeof(sample));
+	memcpy(device, device_default, sizeof(device));
+	memcpy(config, config_default, sizeof(config));
+	memcpy(bos, bos_default, sizeof(bos));
+	mt7601u_usb_apply_efuse(eeprom, device, config, bos);
+	assert(!memcmp(device, rom_device, sizeof(device)));
+	assert(!memcmp(config, rom_config, sizeof(config)));
+	assert(!memcmp(bos, bos_default, sizeof(bos)));
+
+	/* A block-2 read failure leaves the capability descriptor alone. */
+	memcpy(bos, bos_default, sizeof(bos));
+	mt7601u_usb_apply_efuse(eeprom, device, config, (uint8_t *)0);
+	assert(!memcmp(bos, bos_default, sizeof(bos)));
+
+	/* Any other selector, including erased eFuse, keeps every default. */
+	for (unsigned selector = 0; selector < 16; selector++) {
+		if (selector == 2)
+			continue;
+		eeprom[0x11] = (uint8_t)selector;
+		memcpy(device, device_default, sizeof(device));
+		memcpy(config, config_default, sizeof(config));
+		mt7601u_usb_apply_efuse(eeprom, device, config, bos);
+		assert(!memcmp(device, device_default, sizeof(device)));
+		assert(!memcmp(config, config_default, sizeof(config)));
+	}
+}
+
 static void test_events(struct mt7601u_runtime *runtime)
 {
 	struct mt7601u_fce_state *state = &runtime->fce;
@@ -1047,6 +1091,7 @@ int main(void)
 	test_led(&runtime);
 	test_wowlan(&runtime);
 	test_usb_config_speed();
+	test_usb_efuse_descriptors();
 
 	store_le32(body, Q_SELECT);
 	store_le32(body + 4, 1);

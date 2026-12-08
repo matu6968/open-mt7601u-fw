@@ -4,6 +4,7 @@
 #include "mt7601u_iq_calibration.h"
 #include "mt7601u_log_ring.h"
 #include "mt7601u_usb_desc.h"
+#include "mt7601u_efuse.h"
 
 #ifdef __NDS32__
 #include <nds32_intrinsic.h>
@@ -74,12 +75,12 @@ static int usb_link_high_speed(void)
 static uint32_t usb_memory_base;
 
 /* These are static descriptor defaults recovered at Imilab ILM 0xCA84.
- * The original PHY probe patches descriptor bytes at runtime (FUN_4d44).
- * These defaults can differ from BootROM's cached descriptors, so the first
- * runtime USB reset can replace the USB node during re-enumeration.
+ * Board-specific bytes are replaced from eFuse before USB service starts; see
+ * mt7601u_usb_apply_efuse. Without that, the descriptors differ from the ones
+ * the host cached from BootROM and a USB reset re-enumerates the adapter.
  * Keeping them as byte arrays matters: the NDS32 image is big-endian, but USB
  * descriptors are byte streams. */
-static const uint8_t usb_device_descriptor[] = {
+static uint8_t usb_device_descriptor[] = {
 	0x12u, 0x01u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u, 0x40u,
 	0x8Fu, 0x14u, 0x01u, 0x76u, 0x01u, 0x00u, 0x01u, 0x02u,
 	0x03u, 0x01u,
@@ -90,12 +91,12 @@ static const uint8_t usb_device_qualifier_descriptor[] = {
 	0x01u, 0x00u,
 };
 
-static const uint8_t usb_bos_descriptor[] = {
+static uint8_t usb_bos_descriptor[] = {
 	0x05u, 0x0Fu, 0x0Cu, 0x00u, 0x01u,
 	0x07u, 0x10u, 0x02u, 0x02u, 0x00u, 0x00u, 0x00u,
 };
 
-static const uint8_t usb_configuration_descriptor[] = {
+static uint8_t usb_configuration_descriptor[] = {
 	0x09u, 0x02u, 0x4Au, 0x00u, 0x01u, 0x01u, 0x00u, 0xA0u, 0x50u,
 	0x09u, 0x04u, 0x00u, 0x00u, 0x08u, 0xFFu, 0xFFu, 0xFFu, 0x00u,
 	0x07u, 0x05u, 0x84u, 0x02u, 0x00u, 0x02u, 0x00u,
@@ -1300,6 +1301,17 @@ static int __attribute__((unused)) usb_control_ready(void)
 		return 0;
 	USB_EVENT_STATUS = 1u;
 	return 1;
+}
+
+void mt7601u_usb_descriptors_init(const struct mt7601u_efuse_snapshot *efuse)
+{
+	/* Logical blocks 1 and 2 cover eFuse 0x10..0x2f. */
+	if (efuse->block_status[1] != MT7601U_EFUSE_OK)
+		return;
+	mt7601u_usb_apply_efuse(efuse->logical, usb_device_descriptor,
+		usb_configuration_descriptor,
+		efuse->block_status[2] == MT7601U_EFUSE_OK ?
+			usb_bos_descriptor : (uint8_t *)0);
 }
 
 void mt7601u_usb_init(struct mt7601u_runtime *runtime)

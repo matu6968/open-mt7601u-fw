@@ -116,6 +116,7 @@ void independent_entry(void)
 	mt7601u_efuse_log(&efuse_snapshot);
 	/* Host pre-upload clock setup has completed. Linux does not yet own CSR access. */
 	mt7601u_rf_bbp_boot_report();
+	mt7601u_usb_descriptors_init(&efuse_snapshot);
 	mt7601u_usb_init(&runtime);
 	mt7601u_log_printf("independent: usb ok\n");
 	SYS_RUN = 1u;
