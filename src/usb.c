@@ -1351,6 +1351,14 @@ static void __attribute__((unused)) mt7601u_usb_service_transactions(
 	mt7601u_publish_transport_diagnostics(runtime);
 }
 
+static void usb_suspend_event(struct mt7601u_runtime *runtime)
+{
+	mt7601u_usb_suspend();
+	mt7601u_wow_suspend();
+	mt7601u_power_usb_suspend();
+	runtime->usb_suspend_events++;
+}
+
 void mt7601u_usb_irq(struct mt7601u_runtime *runtime)
 {
 	uint32_t usb_status;
@@ -1411,6 +1419,14 @@ void mt7601u_usb_irq(struct mt7601u_runtime *runtime)
 		usb_ep0_restore_gie(saved_psw);
 		return;
 	}
+
+	/* While source 2 is masked above, a suspend does not get this far. Linux
+	 * disables WLAN before it suspends the port, so the event stayed latched
+	 * until the host had resumed and enabled WLAN, and the MCU then slept on
+	 * a bus in use. Take the suspend bit alone; power.c checks that the bus
+	 * is idle before it sleeps. */
+	if ((SYS_INT_ENABLE & 4u) == 0u && (usb_cmd & 8u) != 0u)
+		usb_suspend_event(runtime);
 
 	runtime->usb_irq_count++;
 	runtime->last_usb_status = usb_status;
@@ -1484,15 +1500,10 @@ void mt7601u_usb_dispatch_interrupt(struct mt7601u_runtime *runtime)
 	 * suppressing capture here leaves a FIFO-not-ready retry stuck forever. */
 	if ((event_status & 1u) != 0u) {
 		mt7601u_usb_capture_setup(runtime, 0u);
-		/* A request from the host: the bus is no longer suspended. */
-		mt7601u_power_usb_resume();
 		runtime->service_progress++;
 	}
 	if ((event_status & 8u) != 0u) {
-		mt7601u_usb_suspend();
-		mt7601u_wow_suspend();
-		mt7601u_power_usb_suspend();
-		runtime->usb_suspend_events++;
+		usb_suspend_event(runtime);
 	}
 	if ((event_status & 0x10u) != 0u) {
 		mt7601u_usb_resume_reset();
@@ -1505,6 +1516,10 @@ void mt7601u_usb_dispatch_interrupt(struct mt7601u_runtime *runtime)
 		mt7601u_usb_program_endpoints();
 		runtime->usb_map_events++;
 	}
+	/* A request from the host means the bus is in use, also when the same
+	 * snapshot holds a suspend event. */
+	if ((event_status & 1u) != 0u)
+		mt7601u_power_usb_resume();
 	/* FUN_597c ends with a readback of USB+0x630 after the W1C event
 	 * writes. Bound those writes/readback with DSB so acknowledgement finishes
 	 * before IRET can expose the next pending event. */
@@ -1516,6 +1531,22 @@ void mt7601u_usb_dispatch_interrupt(struct mt7601u_runtime *runtime)
 	__nds32__dsb();
 #endif
 	usb_ep0_restore_gie(saved_psw);
+}
+
+/* USB+0x630 bit 1 latches without being enabled in USB+0x660. It is taken to
+ * be start-of-frame: bits 0, 3, 4 and 5 match the Cadence CUSB2 interrupt
+ * register, where bit 1 is that. */
+#define USB_EVENT_SOF	2u
+
+void mt7601u_usb_sof_clear(void)
+{
+	USB_CMD_630 = USB_EVENT_SOF;
+	(void)USB_CMD_630;
+}
+
+int mt7601u_usb_sof_seen(void)
+{
+	return (USB_CMD_630 & USB_EVENT_SOF) != 0u;
 }
 
 /* Called only by the assembly interrupt vector, never by foreground polls. */

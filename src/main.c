@@ -206,15 +206,17 @@ void independent_entry(void)
 void independent_interrupt_dispatch(void)
 {
 	uint32_t pending = mt7601u_usb_record_interrupt();
-	/* Wake sources used while asleep, then USB. */
-	uint32_t handled = mt7601u_power_irq(pending);
+	uint32_t handled;
 
 	/* Like stock's source dispatcher, qualify USB events with SYS source 2.
 	 * USB+0x630 also reads back acknowledgements after the source clears. */
 	if ((pending & 4u) != 0u)
 		mt7601u_usb_dispatch_interrupt(&runtime);
+	/* Wake sources used while asleep. As in stock, after USB: a resume
+	 * ends a suspend reported with it. */
+	handled = mt7601u_power_irq(pending);
 #if INDEPENDENT_LOGGING
-	else if (handled == 0u) {
+	if ((pending & 4u) == 0u && handled == 0u) {
 		unhandled_irq_status = pending;
 		unhandled_irq_events++;
 	}

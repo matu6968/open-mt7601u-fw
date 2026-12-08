@@ -61,6 +61,15 @@ IMAGES = {
     'nostandby': QUAL / 'bisect' / 'nostandby-verbose.bin',
     # HEAD with light sleep that ends on a host request; candidate fix under test.
     'lightsetup': QUAL / 'bisect' / 'lightsetup-verbose.bin',
+    # Mode 5 for USB suspend: the failing 6449248 verbose image, cb7f355 with mode 5 put
+    # back, and the candidate fix; for diagnosis only.
+    'deepold': QUAL / 'bisect' / 'deepold-verbose.bin',
+    'deepsetup': QUAL / 'bisect' / 'deepsetup-verbose.bin',
+    'deep': QUAL / 'bisect' / 'deep-verbose.bin',
+    'deepquiet': QUAL / 'bisect' / 'deep-quiet.bin',
+    # The same, also noticing a suspend while WLAN is disabled.
+    'deep2': QUAL / 'bisect' / 'deep2-verbose.bin',
+    'deep2quiet': QUAL / 'bisect' / 'deep2-quiet.bin',
     # The override installed before testing began; for diagnosis only.
     'everyday': QUAL / 'original-override.bin',
 }
@@ -362,10 +371,10 @@ class ControlTransfer(ctypes.Structure):
 USBDEVFS_CONTROL = 0xc0005500 | ctypes.sizeof(ControlTransfer) << 16
 
 
-def control(request_type, request, index, length):
+def control(request_type, request, index, length, value=0):
     """One vendor control transfer to the adapter."""
     buffer = ctypes.create_string_buffer(max(length, 1))
-    transfer = ControlTransfer(request_type, request, 0, index, length, 1000,
+    transfer = ControlTransfer(request_type, request, value, index, length, 1000,
                                ctypes.cast(buffer, ctypes.c_void_p))
     handle = os.open(usb_node(), os.O_RDWR)
     try:
@@ -378,6 +387,12 @@ def control(request_type, request, index, length):
 def register_read(offset):
     """The vendor request the driver uses, answered by the firmware."""
     return int.from_bytes(control(0xc0, 7, offset, 4), 'little')
+
+
+def register_write(offset, value):
+    """As the driver writes a register: two 16-bit halves carried in wValue."""
+    control(0x40, 2, offset, 0, value & 0xffff)
+    control(0x40, 2, offset + 2, 0, value >> 16)
 
 
 def log_text(header, data):
@@ -1089,41 +1104,95 @@ def firmware_answers():
         return {'error': str(error)}
 
 
+WLAN_FUN_CTRL = 0x0080
+WLAN_EN, WLAN_CLK_EN = 1, 2
+
+
+def wlan_on():
+    """The register accesses of the driver's resume (mt7601u_chip_onoff), up to the MAC.
+
+    Rebinding the driver is not the same: it resets the bus first, which ends a USB
+    suspend in the firmware and hides a failure here.
+    """
+    value = register_read(WLAN_FUN_CTRL)
+    register_write(WLAN_FUN_CTRL, value)
+    register_write(WLAN_FUN_CTRL, value | WLAN_EN | WLAN_CLK_EN)
+    time.sleep(0.05)
+    return {'cmb_ctrl': f'{register_read(0x0020):08x}', 'mac': f'{register_read(0x1000):08x}'}
+
+
+def wlan_off():
+    register_write(WLAN_FUN_CTRL, register_read(WLAN_FUN_CTRL) & ~WLAN_EN)
+
+
+def suspend_cycle(cycle, power, results_dir, data):
+    """Suspend and resume the port, then turn WLAN on. Returns an error, or None."""
+    (power / 'autosuspend_delay_ms').write_text('0')
+    (power / 'control').write_text('auto')
+    wait_for('port suspend', lambda: (power / 'runtime_status').read_text().strip()
+             == 'suspended', 20)
+    time.sleep(5)
+    (power / 'control').write_text('on')
+    # A failure can silence the adapter, so read the log before WLAN in the first cycle.
+    # That adds many requests, and the driver makes none, so even cycles go straight on.
+    if cycle % 2:
+        save_firmware_log(results_dir, data, 'resumed.log')
+        # Only a verbose image has this log. Surviving without sleeping proves nothing.
+        if 'firmware_saw' in data:
+            data.setdefault('slept_while_suspended',
+                            data['firmware_saw']['power: sleep mode='] > 0)
+    data['wlan_on'] = wlan_on()
+    if data['wlan_on']['mac'] in ('00000000', 'ffffffff'):
+        return 'no MAC after WLAN was turned on'
+    time.sleep(1)
+    answers = firmware_answers()
+    if answers.get('mcu_com_reg0') != 1:
+        return str(answers)
+    save_firmware_log(results_dir, data)
+    # With WLAN still on, the firmware would sleep differently next time.
+    wlan_off()
+    return None
+
+
 def test_usb_suspend(ctx, name, results_dir):
     """Suspend and resume only the adapter's USB port; this computer stays awake."""
     device = usb_device()
     interface_id = f'{device.name}:1.0'
     power = device / 'power'
     number = (device / 'devnum').read_text().strip()
-    data = {'before': firmware_answers()}
+    data = {'before': firmware_answers(), 'cycles': 0}
     if 'error' in data['before']:
         raise RuntimeError(f'no register access before suspending: {data["before"]}')
     # As on system suspend, the driver shuts the radio down first.
     (DRIVER / 'unbind').write_text(interface_id)
     time.sleep(3)
     saved = {n: (power / n).read_text().strip() for n in ('control', 'autosuspend_delay_ms')}
+    failure = None
     try:
-        (power / 'autosuspend_delay_ms').write_text('0')
-        (power / 'control').write_text('auto')
-        try:
-            wait_for('port suspend', lambda: (power / 'runtime_status').read_text().strip()
-                     == 'suspended', 20)
-        except Fail as error:
-            return None, {**data, 'not_run': f'the port did not suspend: {error}'}
-        time.sleep(10)
-        with contextlib.suppress(OSError):
-            (power / 'control').write_text('on')
-        time.sleep(3)
+        for cycle in range(1, ctx.args.cycles + 1):
+            try:
+                failure = suspend_cycle(cycle, power, results_dir, data)
+            except Fail as error:
+                if not data['cycles']:
+                    return None, {**data, 'not_run': f'the port did not suspend: {error}'}
+                failure = str(error)
+            except (OSError, TypeError) as error:  # silent, or gone from the bus
+                failure = str(error)
+            if failure:
+                failure = f'cycle {cycle}: {failure}'
+                break
+            data['cycles'] = cycle
     finally:
         for key, value in saved.items():
             with contextlib.suppress(OSError):
                 (power / key).write_text(value)
-    data['after'] = [firmware_answers() for _ in range(3)]
     same = usb_device() is not None and (device / 'devnum').exists() and (
         device / 'devnum').read_text().strip() == number
     data['same_device'] = same
-    ok = same and all(a.get('mcu_com_reg0') == 1 for a in data['after'])
-    if not ok:
+    if failure or not same:
+        data['failure'] = failure or 're-enumerated'
+        if usb_device():
+            post_mortem(results_dir, data)
         # Do not rebind: the driver would keep polling a silent adapter.
         print('\a\n>>> The adapter did not come back. UNPLUG it now.', flush=True)
         notify('Unplug the MT7601U adapter', 'It did not come back from USB suspend.',
@@ -1139,7 +1208,7 @@ def test_usb_suspend(ctx, name, results_dir):
     station = Station(wait_interface(), ctx.ssid, ctx.key, ctx.host_ip, results_dir)
     station.start()
     data['pings_of_10'] = station.ping(10)
-    return data['pings_of_10'] >= 9, data
+    return data['pings_of_10'] >= 9 and data.get('slept_while_suspended', True), data
 
 
 # ------------------------------------- device suspend without sleeping
@@ -1148,13 +1217,15 @@ PM_TEST = Path('/sys/power/pm_test')
 PM_DELAY = Path('/sys/module/suspend/parameters/pm_test_delay')
 
 
-def save_firmware_log(results_dir, data):
+def save_firmware_log(results_dir, data, filename='firmware.log'):
     log_ring = firmware_log()
     if log_ring:
-        (results_dir / 'firmware.log').write_text(log_ring)
+        (results_dir / filename).write_text(log_ring)
         data['firmware_saw'] = {k: log_ring.count(k) for k in
                                 ('Suspend!', 'ResumeIRQ', 'power: sleep mode=', 'power: wake',
-                                 'power: resume interrupt', 'power: host back')}
+                                 'power: resume interrupt', 'power: host back',
+                                 'power: bus active', 'power: sleep skipped',
+                                 'power: sleep mode=5', 'power: deep xtal=')}
 
 
 def post_mortem(results_dir, data):
@@ -1862,8 +1933,8 @@ Images: {', '.join(args.images)}""")
             print(f'  [{image}] in-tree driver: 3 cold starts (3 replugs), recovery, 15 min soak '
                   f'with rekey, 10 min idle, TKIP/WEP, 3 router reboots{extra}')
         if 'usbsuspend' in args.only:
-            print(f'  [{image}] suspend only the adapter USB port (1 replug); the computer '
-                  'stays awake')
+            print(f'  [{image}] suspend only the adapter USB port, {args.cycles} time(s) '
+                  '(1 replug); the computer stays awake')
         if 'pm' in args.only:
             print(f'  [{image}] suspend and resume all devices without sleeping (1 replug)')
         if 'keys' in args.only:
@@ -1891,6 +1962,8 @@ def main():
                              'computer and one such run locked it up')
     parser.add_argument('--redo', nargs='+', default=[], metavar='TEST',
                         help='run these tests again, for example after a power cut')
+    parser.add_argument('--cycles', type=int, default=1,
+                        help='port suspends per image in the usbsuspend test')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--test-notification', action='store_true',
                         help='send one desktop notification and exit')

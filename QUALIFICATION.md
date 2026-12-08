@@ -5,8 +5,8 @@ images carried live 2.4 GHz WPA2-PSK/CCMP traffic on the same phone hotspot.
 The [2026-12-08 hardware series](#hardware-series-2026-12-08) covers the
 release gate for the images from commit `6449248`, with an OpenWrt access point
 in place of the phone hotspot. Those images fail system suspend. Fixed images
-pass the kernel's device suspend test, and the series is being repeated on
-them.
+pass it ([suspend failure](#suspend-failure-fixed)), but the rest of the series
+has not been repeated on them.
 
 The hardware series uses unmodified IMILAB as a control against the same
 phone and LAN traffic peer. Each candidate needs three clean cold starts
@@ -226,7 +226,7 @@ firmware served fixed descriptors, while BootROM and IMILAB take board fields
 from eFuse. Commit `6449248` applies the same eFuse fields, and the USB reset
 test then kept the device without re-enumeration.
 
-### Suspend failure (open)
+### Suspend failure (fixed)
 
 The kernel's device suspend test (`pm_test=platform`, which suspends and
 resumes all devices without entering sleep) was run with the adapter connected
@@ -243,13 +243,45 @@ errors and left the host unusable, and one suspend with the verbose image
 locked it up. Suspending only the adapter's USB port did not reproduce the
 failure.
 
-Cause: during USB suspend the MCU slept, and a plain resume raised no event
-that it handled, so it never left the suspended state. A build with light
-sleep showed it still cycling through sleep after the driver had resumed. The
-fix uses light sleep and ends the suspend on the host's next request; a test
-build of it passed the device suspend test. The images above predate the fix,
-and the series is being repeated on the fixed images. With an unfixed build,
-unplug the adapter before suspending.
+Cause: Linux disables WLAN before it suspends the port, and while WLAN is
+disabled the main loop masks the USB interrupt source and did not see the
+suspend. The event stayed latched until the host had resumed and enabled WLAN.
+The MCU then slept on a bus in use, and in mode 5 (deep sleep, the IMILAB
+default) that stopped USB for good.
+
+Commit `cb7f355` uses light sleep and ends the suspend on the host's next
+request. Its images (quiet `ed399f68`, verbose `ae050094`) each passed the
+device suspend test once, but the sleep still came after the resume, so this
+did not test sleeping during a suspend. The images in the table above predate
+it. With one of those, unplug the adapter before suspending.
+
+A port-only suspend test that turns WLAN on as the driver does, without a bus
+reset, reproduces the failure with the host awake:
+
+| Image | Result |
+| --- | --- |
+| IMILAB control | Pass, 2 of 2 cycles |
+| Verbose (`19d1e084`) | Fail in cycle 1, `-71` |
+| `cb7f355` with mode 5 put back (`8a0e05fa`) | Fail in cycle 1, `-71` |
+| Checking the bus before sleeping (`15ed90ec`) | Survived 2 of 2 cycles, but never slept |
+| Also seeing the suspend with WLAN disabled, verbose (`b263b8aa`) | Pass, 20 of 20 cycles, one mode 5 sleep in each |
+| The same, quiet (`3aaacb97`) | Pass, 20 of 20 cycles |
+
+In the first three open images, the firmware log read after the resume and
+before WLAN was enabled showed no suspend. In `b263b8aa` it showed a mode 5
+sleep. The bus was idle before it and active after it, the USB resume interrupt
+(SYS+`0x25c` bit 15) had fired, and the crystal and PLL were ready after two
+polls. The quiet image keeps no sleep log, so its result shows recovery only.
+
+`b263b8aa` and `3aaacb97` also passed the device suspend test three times each,
+with 20 of 20 pings after every resume and no USB errors. The verbose image
+logged one mode 5 sleep in each run.
+
+The quiet image (`3aaacb97`) then went through three real suspends
+(suspend-to-idle) of 18, 5 and 7 minutes while connected under NetworkManager.
+Each time it was associated again 2 seconds after the resume and answered every
+ping (11 in all). The kernel logged no USB error, re-enumeration or firmware
+reload. The host counted 31 minutes of hardware sleep over the three.
 
 ### Not covered
 - Wake on WLAN was not run. The companion Linux patch does not send WoW config

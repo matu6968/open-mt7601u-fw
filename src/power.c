@@ -99,6 +99,11 @@ static struct {
 	uint8_t ps_sleep;
 	/* Null frame sequence (0xfb3e), wraps at 256 as in IMILAB. */
 	uint8_t null_seq;
+	/* Mode 5 wake: polls until each clock-ready bit, for the log. */
+	uint16_t xtal_polls;
+	uint16_t pll_polls;
+	/* SYS+0x25c bits seen by the interrupt path since the last sleep. */
+	volatile uint32_t wake_status;
 } power = { .mode = 5u };
 
 /* Times a host request or bus reset ended a USB suspend. */
@@ -238,12 +243,14 @@ static void deep_sleep(uint32_t time)
 		if (n == 2001u)
 			break;
 	}
+	power.xtal_polls = (uint16_t)n;
 	WLAN_REG(0x20u) = 0x00C0DFC8u;
 	for (n = 0u; (SYS_REG(0x20u) & 0x00800000u) == 0u; n++) {
 		power_delay(4u);
 		if (n == 3001u)
 			break;
 	}
+	power.pll_polls = (uint16_t)n;
 	WLAN_REG(0x3Cu) = 0u;
 	WLAN_REG(0x80u) = saved_80;
 	WLAN_REG(0xC0u) = saved_c0;
@@ -328,16 +335,31 @@ static uint32_t sleep_sources(void)
 		SLEEP_SOURCES & ~SOURCE_USB : SLEEP_SOURCES;
 }
 
-/* IMILAB 0xb1d0. */
-static void power_sleep(uint32_t mode, uint32_t time)
+/* IMILAB 0xb1d0. A sleep for USB suspend is skipped if the host returns
+ * before it starts. */
+static void power_sleep(uint32_t mode, uint32_t time, int for_suspend)
 {
 	uint32_t saved = SYS_INT_ENABLE;
 
 	mt7601u_log_printf("power: sleep mode=%u time=%u\n", mode, time);
+	power.wake_status = 0u;
 	SYS_INT_ENABLE = 0u;
+	/* Set before any wake source can interrupt, unlike IMILAB: the
+	 * interrupt path then arms the 1 ms wake timer, so a wake that arrives
+	 * ahead of the standby does not leave the MCU asleep. */
+	power.sleeping = 1u;
 	SYS_INT_ENABLE = sleep_sources();
+	if (for_suspend && !power.usb_suspended) {
+		power.sleeping = 0u;
+		SYS_INT_ENABLE = saved;
+		mt7601u_log_printf("power: sleep skipped\n");
+		return;
+	}
 	mcu_sleep(mode, time);
 	SYS_INT_ENABLE = saved;
+	if (mode == 5u)
+		mt7601u_log_printf("power: deep xtal=%u pll=%u\n",
+			power.xtal_polls, power.pll_polls);
 	WLAN_REG(WLAN_MAC_SYS_CTRL) = 0xCu;
 	if (power.advanced) {
 		struct mt7601u_rf_bbp_ports ports;
@@ -354,7 +376,26 @@ static void power_sleep(uint32_t mode, uint32_t time)
 		}
 		wait_ms(2u);
 	}
-	mt7601u_log_printf("power: wake\n");
+	mt7601u_log_printf("power: wake status=%x usb=%x\n", power.wake_status,
+		USB_CMD_630);
+}
+
+/* The sleep mode for USB suspend (FUN_SET 3, default 5). Entering mode 5 with
+ * WLAN enabled, on a bus in use, lost USB for good, so use light sleep while
+ * it is enabled. Linux disables WLAN before it suspends the port. */
+static uint32_t suspend_mode(void)
+{
+	return power.mode == 5u && (WLAN_REG(0x80u) & 1u) != 0u ?
+		1u : power.mode;
+}
+
+/* The suspend event may be old, or the bus may have resumed without an event:
+ * look for start-of-frame packets, which a suspended bus does not carry. */
+static int bus_active(void)
+{
+	mt7601u_usb_sof_clear();
+	wait_ms(2u);
+	return mt7601u_usb_sof_seen();
 }
 
 static uint32_t payload_word(const uint8_t *payload, uint16_t length,
@@ -666,19 +707,22 @@ void mt7601u_power_service(void)
 		}
 	}
 	if (request) {
-		power_sleep(mode, time);
+		power_sleep(mode, time, 0);
 		return;
 	}
 	/* IMILAB's WIFI task (ILM 0xb6d0) sleeps again on every tick while
 	 * USB stays suspended, unless WoW or advanced power saving is on. */
 	if (((SYS_REG(0u) >> 16) != 0x7610u ||
 	     (SYS_REG(0x104u) & 0x00100000u) != 0u) &&
-	    power.usb_suspended && !mt7601u_wow_enabled() && !power.advanced)
-		/* IMILAB sleeps here in mode 5 by default. This firmware then
-		 * cannot answer once the host resumes, so use light sleep. A
-		 * plain resume raises no event here: the host's next request
-		 * ends the suspend (see usb.c). */
-		power_sleep(power.mode == 5u ? 1u : power.mode, 0u);
+	    power.usb_suspended && !mt7601u_wow_enabled() && !power.advanced) {
+		/* The host's next request also ends the suspend (see usb.c). */
+		if (bus_active()) {
+			mt7601u_log_printf("power: bus active\n");
+			mt7601u_power_usb_resume();
+		} else {
+			power_sleep(suspend_mode(), 0u, 1);
+		}
+	}
 	/* Woken by the wake timer in window mode: open the next window. */
 	if (power.window_wake) {
 		power.window_wake = 0u;
@@ -690,7 +734,7 @@ void mt7601u_power_service(void)
 	    (int32_t)(power.ticks - power.window_deadline) >= 0) {
 		power.window_armed = 0u;
 		if (power.advanced && !mt7601u_wow_signalled())
-			power_sleep(1u, WINDOW_PERIOD_US - power.window_ms * 1000u);
+			power_sleep(1u, WINDOW_PERIOD_US - power.window_ms * 1000u, 0);
 	}
 }
 
@@ -709,6 +753,7 @@ uint32_t mt7601u_power_irq(uint32_t pending)
 	if ((active & SOURCE_WAKE) != 0u) {
 		uint32_t status = SYS_REG(SYS_WAKE_STATUS);
 
+		power.wake_status |= status;
 		if ((status & 1u) != 0u) {
 			/* LED 0 follows SYS+0x80 bit 8: steady or off. */
 			SYS_REG(0x27Cu) = (SYS_REG(0x80u) & 0x100u) != 0u ?

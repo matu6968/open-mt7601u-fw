@@ -22,7 +22,7 @@ uint8_t mt7601u_power_mode(void);
 /* Foreground loop, task level with GIE enabled: runs a requested sleep, or
  * sleeps while USB is suspended without WoW or advanced power saving. */
 void mt7601u_power_service(void);
-/* Interrupt context, before source dispatch. Returns the SYS sources it
+/* Interrupt context, after USB dispatch. Returns the SYS sources it
  * handled. */
 uint32_t mt7601u_power_irq(uint32_t pending);
 /* USB suspend and resume/reset events, interrupt context. */

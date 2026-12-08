@@ -29,9 +29,43 @@ static volatile uint32_t *test_mmio(uint32_t address)
 #include "../src/power.c"
 #include "../src/crypto.c"
 #include "../src/rekey.c"
+/* test_mmio has no write-1-to-clear registers, so the start-of-frame flag is
+ * a test variable instead. */
+#define mt7601u_usb_sof_clear real_usb_sof_clear
+#define mt7601u_usb_sof_seen real_usb_sof_seen
+#include "../src/usb.c"
+#undef mt7601u_usb_sof_clear
+#undef mt7601u_usb_sof_seen
 #include "mt7601u_usb_desc.h"
 
+/* Not part of the code under test. */
+volatile uint32_t mt7601u_trap_code, mt7601u_trap_cause;
+
+void mt7601u_packet_service(struct mt7601u_runtime *runtime, uint32_t events)
+{
+	(void)runtime;
+	(void)events;
+}
+
+void mt7601u_packet_receive(struct mt7601u_runtime *runtime)
+{
+	(void)runtime;
+}
+
 static uint32_t calibration, tssi_value;
+static int bus_sof, sof_cleared;
+
+void mt7601u_usb_sof_clear(void)
+{
+	sof_cleared = 1;
+}
+
+int mt7601u_usb_sof_seen(void)
+{
+	assert(sof_cleared);
+	sof_cleared = 0;
+	return bus_sof;
+}
 
 enum mt7601u_rf_bbp_status mt7601u_bbp_write(unsigned reg, uint8_t value)
 {
@@ -500,14 +534,22 @@ static void test_power(void)
 	       WLAN_REG(0x720u) == 0x77u && WLAN_REG(0x3Cu) == 0 &&
 	       !power.fast_delay);
 
-	/* USB suspend uses light sleep where the default mode is deep sleep:
-	 * only light sleep programs SYS+0x38. The host returning ends it. */
+	/* USB suspend sleeps in mode 5 only while WLAN is disabled. Only light
+	 * sleep programs SYS+0x38, and only mode 5 counts clock polls. */
 	mt7601u_power_set_mode(5);
 	mt7601u_power_usb_suspend();
+	WLAN_REG(0x80u) = 0x10u;
 	SYS_REG(0x38u) = 0;
+	power.xtal_polls = power.pll_polls = 0xffffu;
 	mt7601u_power_service();
-	assert((SYS_REG(0x38u) & 0x1fffu) != 0u);
+	assert(SYS_REG(0x38u) == 0 && power.xtal_polls == 0 && power.pll_polls == 0);
+	assert(WLAN_REG(0x80u) == 0x10u && power.usb_suspended && !power.sleeping);
+	WLAN_REG(0x80u) = 0x11u;
+	power.xtal_polls = 0xffffu;
+	mt7601u_power_service();
+	assert((SYS_REG(0x38u) & 0x1fffu) != 0u && power.xtal_polls == 0xffffu);
 	assert(mt7601u_power_mode() == 5);
+	/* The host returning ends the suspend, and counts once. */
 	{
 		uint32_t returns = host_returns;
 
@@ -519,6 +561,20 @@ static void test_power(void)
 	WLAN_REG(0x1004u) = 0;
 	mt7601u_power_service();
 	assert(SYS_REG(0x38u) == 0 && WLAN_REG(0x1004u) == 0);
+	/* So does an active bus, before any sleep. */
+	mt7601u_power_usb_suspend();
+	bus_sof = 1;
+	mt7601u_power_service();
+	assert(!power.usb_suspended && SYS_REG(0x38u) == 0 && WLAN_REG(0x1004u) == 0);
+	bus_sof = 0;
+	/* The host returned after the decision to sleep: no sleep, and the
+	 * interrupt enables are as before. A requested sleep still runs. */
+	SYS_INT_ENABLE = 0x4u;
+	power_sleep(1u, 0u, 1);
+	assert(SYS_REG(0x38u) == 0 && WLAN_REG(0x1004u) == 0 &&
+	       !power.sleeping && SYS_INT_ENABLE == 0x4u);
+	power_sleep(1u, 0u, 0);
+	assert(SYS_REG(0x38u) != 0 && WLAN_REG(0x1004u) == 0xCu);
 
 	/* USB suspend sleeps in the FUN_SET 3 mode unless WoW is on; an
 	 * unknown mode returns without sleeping but still re-enables MAC. */
@@ -554,6 +610,58 @@ static void test_power(void)
 	/* Sources not enabled are left alone. */
 	SYS_INT_ENABLE = 0x4u;
 	assert(mt7601u_power_irq(0x8006u) == 0);
+}
+
+/* One USB interrupt with these USB+0x630 events. */
+static void usb_interrupt(struct mt7601u_runtime *runtime, uint32_t events)
+{
+	USB_CMD_630 = events;
+	mt7601u_usb_dispatch_interrupt(runtime);
+}
+
+static void test_usb_suspend_events(struct mt7601u_runtime *runtime)
+{
+	memset(&power, 0, sizeof(power));
+	usb_interrupt(runtime, 8u);
+	assert(power.usb_suspended);
+	/* A SETUP ends it, also one reported together with a suspend. */
+	usb_interrupt(runtime, 1u);
+	assert(!power.usb_suspended);
+	usb_interrupt(runtime, 9u);
+	assert(!power.usb_suspended);
+	/* A bus reset ends it. */
+	usb_interrupt(runtime, 8u);
+	usb_interrupt(runtime, 0x10u);
+	assert(!power.usb_suspended);
+
+	/* WLAN disabled, as Linux leaves it for a suspend: the foreground loop
+	 * masks source 2 and must still see the suspend, and no other event. */
+	WLAN_REG(0x80u) = 0x10u;
+	SYS_INT_ENABLE = 4u;
+	SYS_INT_STATUS = 0;
+	usb_shutdown_irq_mask = 0;
+	runtime->usb_last_setup_signature = usb_setup_signature(usb_setup_byte(0u),
+		usb_setup_byte(4u), usb_setup_word(8u), usb_setup_word(16u),
+		usb_setup_word(24u));
+	runtime->usb_setup_pending = 0;
+	USB_CMD_630 = 0x32u;
+	mt7601u_usb_irq(runtime);
+	assert(!power.usb_suspended && SYS_INT_ENABLE == 0);
+	{
+		uint32_t events = runtime->usb_suspend_events;
+
+		USB_CMD_630 = 8u;
+		mt7601u_usb_irq(runtime);
+		assert(power.usb_suspended && runtime->usb_suspend_events == events + 1u);
+	}
+	/* With WLAN enabled the interrupt owns it. */
+	power.usb_suspended = 0;
+	WLAN_REG(0x80u) = 0x11u;
+	USB_CMD_630 = 8u;
+	mt7601u_usb_irq(runtime);
+	assert(!power.usb_suspended && SYS_INT_ENABLE == 4u);
+	SYS_INT_ENABLE = 0;
+	USB_CMD_630 = 0;
 }
 
 static const uint8_t test_bssid[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
@@ -1253,6 +1361,11 @@ int main(void)
 
 	test_events(&runtime);
 	test_power();
+	{
+		struct mt7601u_runtime usb_runtime = {0};
+
+		test_usb_suspend_events(&usb_runtime);
+	}
 	test_advanced_power(&runtime);
 	test_wow_keys();
 	test_rekey(&runtime);

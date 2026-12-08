@@ -148,6 +148,9 @@ void mt7601u_dma_init(struct mt7601u_runtime *runtime);
 void mt7601u_usb_irq(struct mt7601u_runtime *runtime);
 void mt7601u_usb_dispatch_interrupt(struct mt7601u_runtime *runtime);
 uint32_t mt7601u_usb_record_interrupt(void);
+/* Start-of-frame seen since the last clear: the bus is not suspended. */
+void mt7601u_usb_sof_clear(void);
+int mt7601u_usb_sof_seen(void);
 void mt7601u_usb_ep0_service(struct mt7601u_runtime *runtime);
 void mt7601u_fce_service(struct mt7601u_runtime *runtime);
 /* Queue one MCU-originated 802.11 frame on the CPU TX ring of the attached
