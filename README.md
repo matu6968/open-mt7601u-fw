@@ -28,8 +28,9 @@ existing installation, pass its installation directory as
 little-endian runtime data and the NDS32 N9 instruction set.
 
 The Makefile defaults to `OPT=-Os` and `LTOFLAGS=-flto`. The quiet image is
-32,808 bytes with LTO and 35,360 bytes without (`make LTOFLAGS=`), against
-52,968 bytes for the previous layout. Only the vectors (`0x0`), entry (`0xa4`), IQ trace (`0xc000`),
+35,484 bytes and the verbose image 40,812 bytes; the IMILAB vendor image is
+52,168 bytes. A build without LTO (`make LTOFLAGS=`) currently fails the layout
+check. Only the vectors (`0x0`), entry (`0xa4`), IQ trace (`0xc000`),
 packet diagnostics (`0xc900`) and log ring (`0xd000`) have fixed addresses;
 the rest of the ILM image is packed contiguously and zero-initialised runtime
 state is not uploaded.
@@ -40,7 +41,9 @@ state is not uploaded.
 | `target_firmware/mt7601u-verbose.bin` | Human-readable calibration and IMILAB-derived messages |
 
 Both images include in-firmware WPA/RSN group rekey during WoW (EAPOL group
-messages 1 and 2, with native HMAC-MD5/SHA1, AES key unwrap and RC4). C code
+messages 1 and 2, with native HMAC-MD5/SHA1, AES key unwrap and RC4). The
+companion Linux patch does not yet pass the keys to the firmware, so this is
+not usable with that driver. C code
 uses the mixed 16/32-bit NDS32 encoding; the assembly vectors stay 32-bit.
 
 The build produces matching ELF and map files and checks placement, firmware
@@ -99,8 +102,9 @@ calibration IDs 1, 4, 5, 6, 7, 8, and 9. An unsupported request fails when it
 requests a response. Sequence zero suppresses the response.
 
 See [qualification status](QUALIFICATION.md) for exact-image testing and
-[firmware diagnostics](LOGGING.md) for event provenance. WEP40, WEP104, and
-TKIP/MIC have Linux hardware-key paths and await end-to-end validation.
+[firmware diagnostics](LOGGING.md) for event provenance. In the 2026-12-08
+series CCMP, TKIP, WEP40 and WEP104 ran with encryption and decryption in the
+MAC. TKIP MIC failure handling is untested.
 
 Firmware source is GPLv2 under [COPYING](COPYING) with [exceptions](COPYING.exceptions) to allow embedding
 or using the interfaces from unmodified firmware built from source or from prebuilt binaries

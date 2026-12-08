@@ -6,6 +6,7 @@ changed temporarily; `--restore` undoes everything, also after a crashed run.
 """
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -14,10 +15,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -39,12 +42,29 @@ IPERF_PORT = 5301
 BCAST_PORT = 5399
 GATE_MBPS = 3.75
 USBDEVFS_RESET = 0x5514
+MON_IOCT_RING_SIZE = 0x9204
 
 IMAGES = {
     'quiet': QUAL / 'out' / 'mt7601u.bin',
     'verbose': QUAL / 'out' / 'mt7601u-verbose.bin',
     'imilab': ROOT.parent.parent / 'blobs' / 'imilab-7601ufw.bin',
+    # Built from 7c9191c, the commit before MCU power saving; for diagnosis only.
+    'nopower': QUAL / 'bisect' / 'nopower-verbose.bin',
+    # HEAD with MCU sleep during USB suspend disabled; for diagnosis only.
+    'nosleep': QUAL / 'bisect' / 'nosleep-verbose.bin',
+    # HEAD with candidate wake-up fixes for the suspend failure; for diagnosis only.
+    'wakesrc': QUAL / 'bisect' / 'wakesrc-verbose.bin',
+    'wakeboth': QUAL / 'bisect' / 'wakeboth-verbose.bin',
+    # HEAD with parts of the USB-suspend sleep removed; for diagnosis only.
+    'light': QUAL / 'bisect' / 'light-verbose.bin',
+    'standbyonly': QUAL / 'bisect' / 'standbyonly-verbose.bin',
+    'nostandby': QUAL / 'bisect' / 'nostandby-verbose.bin',
+    # HEAD with light sleep that ends on a host request; candidate fix under test.
+    'lightsetup': QUAL / 'bisect' / 'lightsetup-verbose.bin',
+    # The override installed before testing began; for diagnosis only.
+    'everyday': QUAL / 'original-override.bin',
 }
+CANDIDATES = ['quiet', 'verbose', 'imilab']
 REPO_KO = QUAL / 'linux-ap' / 'mt7601u.ko'
 
 
@@ -54,6 +74,51 @@ class Fail(Exception):
 
 def log(message):
     print(f'[{time.strftime("%H:%M:%S")}] {message}', flush=True)
+
+
+LAST_NOTIFICATION = []
+
+
+def as_desktop_user(*cmd):
+    """Run a command on the session bus of the user who ran sudo, or return None."""
+    uid = os.environ.get('SUDO_UID') or str(os.getuid())
+    gid = os.environ.get('SUDO_GID') or str(os.getgid())
+    bus = Path(f'/run/user/{uid}/bus')
+    if uid == '0' or not bus.exists() or not shutil.which(cmd[0]):
+        return None
+    full = ['env', f'DBUS_SESSION_BUS_ADDRESS=unix:path={bus}', *cmd]
+    # Root cannot talk to the user's session bus: drop to that user.
+    if os.geteuid() == 0:
+        full = ['setpriv', f'--reuid={uid}', f'--regid={gid}', '--init-groups', *full]
+    return run(full, check=False, timeout=10)
+
+
+def notify(summary, body='', urgent=False, keep=False):
+    """Desktop notification. Never stops the run.
+
+    Urgent ones stay until dismiss_notification(). Others expire and, unless
+    keep is set, are left out of the notification history.
+    """
+    cmd = ['notify-send', '--print-id', '--app-name=MT7601U tests',
+           f'--urgency={"critical" if urgent else "normal"}']
+    if not keep:
+        cmd += ['--transient', '--expire-time=10000']
+    if LAST_NOTIFICATION:
+        cmd.append(f'--replace-id={LAST_NOTIFICATION[0]}')
+    done = as_desktop_user(*cmd, summary, body)
+    if done is None or done.returncode:
+        return False
+    if done.stdout.strip().isdigit():
+        LAST_NOTIFICATION[:] = [done.stdout.strip()]
+    return True
+
+
+def dismiss_notification():
+    """Remove a prompt that no longer applies. GNOME ignores expiry times."""
+    if LAST_NOTIFICATION:
+        as_desktop_user('gdbus', 'call', '--session', '--dest', 'org.freedesktop.Notifications',
+                        '--object-path', '/org/freedesktop/Notifications', '--method',
+                        'org.freedesktop.Notifications.CloseNotification', LAST_NOTIFICATION.pop())
 
 
 def run(cmd, check=True, timeout=60, input_text=None):
@@ -131,7 +196,17 @@ class Router:
                 f'done; rm -rf {ROUTER_BACKUP}; (sleep 1; /etc/init.d/network restart; wifi) '
                 '</dev/null >/dev/null 2>&1 &')
 
+    def wait(self):
+        if self.alive():
+            return
+        print('\a\n>>> Test router unreachable: check its power and the Ethernet cable.',
+              flush=True)
+        notify('Test router unreachable', 'Check its power and the Ethernet cable.', urgent=True)
+        wait_for('the test router', self.alive, 3600, 5)
+        dismiss_notification()
+
     def _wireless(self, channel, options):
+        self.wait()
         script = [f'uci set wireless.radio0.channel={channel}',
                   'uci set wireless.radio0.disabled=0']
         for name in ('key', 'key1', 'wpa_group_rekey', 'bssid'):
@@ -262,17 +337,75 @@ def cold_start(image):
     since = time.time()
     print(f'\a\n>>> UNPLUG the MT7601U adapter and PLUG it back in (next image: {image})',
           flush=True)
+    notify('Replug the MT7601U adapter',
+           f'Unplug it and plug it back in. Next image: {image}', urgent=True)
     wait_for(f'a cold load of build {stamp}',
              lambda: f'Build time: {stamp}' in kernel_log(since), 7 * 86400)
+    dismiss_notification()
     name = wait_interface()
     return name
 
 
-def usb_reset():
+def usb_node():
     device = usb_device()
-    node = '/dev/bus/usb/%03d/%03d' % (int((device / 'busnum').read_text()),
+    return '/dev/bus/usb/%03d/%03d' % (int((device / 'busnum').read_text()),
                                        int((device / 'devnum').read_text()))
-    with open(node, 'wb') as handle:
+
+
+class ControlTransfer(ctypes.Structure):
+    _fields_ = [('request_type', ctypes.c_uint8), ('request', ctypes.c_uint8),
+                ('value', ctypes.c_uint16), ('index', ctypes.c_uint16),
+                ('length', ctypes.c_uint16), ('timeout', ctypes.c_uint32),
+                ('data', ctypes.c_void_p)]
+
+
+USBDEVFS_CONTROL = 0xc0005500 | ctypes.sizeof(ControlTransfer) << 16
+
+
+def control(request_type, request, index, length):
+    """One vendor control transfer to the adapter."""
+    buffer = ctypes.create_string_buffer(max(length, 1))
+    transfer = ControlTransfer(request_type, request, 0, index, length, 1000,
+                               ctypes.cast(buffer, ctypes.c_void_p))
+    handle = os.open(usb_node(), os.O_RDWR)
+    try:
+        fcntl.ioctl(handle, USBDEVFS_CONTROL, transfer)
+    finally:
+        os.close(handle)
+    return buffer.raw[:length]
+
+
+def register_read(offset):
+    """The vendor request the driver uses, answered by the firmware."""
+    return int.from_bytes(control(0xc0, 7, offset, 4), 'little')
+
+
+def log_text(header, data):
+    """The verbose firmware's character ring (LOGGING.md), oldest first."""
+    magic, written = struct.unpack_from('<II', header)
+    if magic != 0x4d544c47:
+        return None
+    if written > len(data):
+        at = written % len(data)
+        data = data[at:] + data[:at]
+    return data[:min(written, len(data))].decode(errors='replace')
+
+
+def firmware_log():
+    """Open verbose images only; others do not serve it."""
+    try:
+        control(0x40, 0x20, 0, 0)  # memory reads start at address 0
+        header = control(0xc0, 0x23, 0xd000, 16)
+        if struct.unpack_from('<I', header)[0] != 0x4d544c47:
+            return None
+        data = b''.join(control(0xc0, 0x23, 0xd010 + o, 64) for o in range(0, 4096, 64))
+        return log_text(header, data)
+    except (OSError, TypeError):
+        return None
+
+
+def usb_reset():
+    with open(usb_node(), 'wb') as handle:
         try:
             fcntl.ioctl(handle, USBDEVFS_RESET, 0)
         except OSError as error:
@@ -632,6 +765,192 @@ def test_cipher(ctx, name, results_dir, cipher):
     return ok, {'pings_of_20': pings, **flows}
 
 
+# ------------------------------------------------------ hardware-key evidence
+
+# Register addresses and cipher numbers from the mt7601u driver (regs.h).
+WCID_ATTR, SKEY_MODE = 0xa800, 0xb000
+CIPHER_MODE = {'wep40': 1, 'wep104': 2, 'wpa-tkip': 3, 'wpa2-tkip': 3, 'ccmp': 4}
+LLC = b'\xaa\xaa\x03'
+
+
+def usb_transfers(records, bus, device):
+    """(endpoint, 'S' or 'C', data) of this device's bulk transfers.
+
+    Each record is one read() of /dev/usbmonN: the usbmon_packet header
+    followed by len_cap bytes of data.
+    """
+    for record in records:
+        if len(record) < 48:
+            continue
+        event, kind, endpoint, number = record[8:12]
+        captured = struct.unpack_from('<I', record, 36)[0]
+        if (kind != 3 or number != device or struct.unpack_from('<H', record, 12)[0] != bus
+                or not 0 < captured <= len(record) - 48):
+            continue
+        yield endpoint, chr(event), record[len(record) - captured:]
+
+
+def data_header(frame):
+    """802.11 header length of a protected data frame that carries a body, else None."""
+    if len(frame) < 24 or (frame[0] >> 2) & 3 != 2 or frame[0] & 0x40 or not frame[1] & 0x40:
+        return None
+    length = 24 + (6 if frame[1] & 3 == 3 else 0)
+    if frame[0] & 0x80:  # QoS, plus HT control when the order bit is set
+        length += 2 + (4 if frame[1] & 0x80 else 0)
+    return length
+
+
+def readable(body):
+    """An LLC/SNAP header where plaintext puts it, allowing for IV or A-MSDU."""
+    return any(body[o:o + 3] == LLC for o in (0, 4, 8, 14, 18, 22))
+
+
+def key_evidence(transfers):
+    """Count what the host handed to the MAC and what the MAC handed back."""
+    stats = dict.fromkeys(('tx_protected', 'tx_plaintext_to_mac', 'rx_unicast',
+                           'rx_unicast_decrypted', 'rx_group', 'rx_group_decrypted',
+                           'rx_decrypted_readable', 'rx_icv_or_mic_errors'), 0)
+    wcids, group_keys = {}, set()
+    for endpoint, event, data in transfers:
+        if not endpoint & 0x80 and event == 'S' and len(data) > 24:
+            info = struct.unpack_from('<I', data)[0]
+            if info >> 30 or (info >> 27) & 7:  # not a WLAN packet (MCU command)
+                continue
+            frame = data[24:]  # after DMA info and TXWI
+            header = data_header(frame)
+            if header is None:
+                continue
+            stats['tx_protected'] += 1
+            stats['tx_plaintext_to_mac'] += readable(frame[header + header % 4:])
+            wcids[data[9]] = wcids.get(data[9], 0) + 1
+        elif endpoint == 0x84 and event == 'C':
+            position = 0
+            while position + 36 <= len(data):
+                length = struct.unpack_from('<H', data, position)[0]
+                if not length or length % 4 or position + 8 + length > len(data):
+                    break
+                segment = data[position:position + 8 + length]
+                position += 8 + length
+                info, control = struct.unpack_from('<II', segment, 4)
+                pad = 2 if info & (1 << 14) else 0
+                frame = segment[32:32 + ((control >> 16) & 0xfff) + pad]
+                header = data_header(frame)
+                if header is None or not info & (1 << 7):  # only our BSS
+                    continue
+                kind = 'rx_group' if frame[4] & 1 else 'rx_unicast'
+                stats[kind] += 1
+                stats['rx_icv_or_mic_errors'] += bool(info & (3 << 9))
+                if info & (1 << 16):
+                    stats[kind + '_decrypted'] += 1
+                    stats['rx_decrypted_readable'] += readable(frame[header + pad:])
+                    if kind == 'rx_group':
+                        group_keys.add((control >> 8) & 3)
+    stats['station_slot'] = max(wcids, key=wcids.get) if wcids else None
+    stats['group_key_ids'] = sorted(group_keys)
+    return stats
+
+
+def key_verdict(stats, security, registers):
+    mode = CIPHER_MODE[security]
+    decrypted = stats['rx_unicast_decrypted'] + stats['rx_group_decrypted']
+    checks = {
+        'tx_encrypted_by_hardware':
+            stats['tx_protected'] > 0 and stats['tx_plaintext_to_mac'] == stats['tx_protected'],
+        'rx_unicast_decrypted_by_hardware':
+            stats['rx_unicast'] > 0
+            and stats['rx_unicast_decrypted'] >= 0.99 * stats['rx_unicast'],
+        'rx_group_decrypted_by_hardware':
+            stats['rx_group'] > 0 and stats['rx_group_decrypted'] >= 0.99 * stats['rx_group'],
+        'decrypted_frames_readable': stats['rx_decrypted_readable'] >= 0.99 * decrypted,
+        'no_icv_or_mic_errors': not stats['rx_icv_or_mic_errors'],
+        'shared_key_table_mode': mode in registers['shared_modes'],
+    }
+    if not security.startswith('wep'):  # WEP uses only the shared keys
+        checks['pairwise_slot_mode'] = (registers['pairwise_mode'] == mode
+                                        and registers['pairwise_flag'])
+    if security == 'ccmp':
+        checks['group_renewal_decrypted'] = len(stats['group_key_ids']) >= 2
+    return checks
+
+
+def read_register(phy, address):
+    base = Path(f'/sys/kernel/debug/ieee80211/{phy}/mt7601u')
+    (base / 'regidx').write_text(str(address))
+    return int((base / 'regval').read_text(), 0)
+
+
+def key_registers(phy, slot):
+    """Cipher modes only. Key material registers are never read."""
+    shared = read_register(phy, SKEY_MODE)
+    attributes = read_register(phy, WCID_ATTR + 4 * slot)
+    return {'shared_modes': [(shared >> (4 * i)) & 15 for i in range(4)],
+            'pairwise_mode': ((attributes >> 1) & 7) | (((attributes >> 10) & 1) << 3),
+            'pairwise_flag': bool(attributes & 1)}
+
+
+class UsbCapture:
+    """usbmon capture held in memory: it contains plaintext, so it is never saved.
+
+    Read directly, because AppArmor forbids signalling tcpdump to stop it.
+    """
+
+    def __enter__(self):
+        device = usb_device()
+        self.bus = int((device / 'busnum').read_text())
+        self.device = int((device / 'devnum').read_text())
+        self.fd = os.open(f'/dev/usbmon{self.bus}', os.O_RDONLY | os.O_NONBLOCK)
+        with contextlib.suppress(OSError):  # a larger ring drops fewer events
+            fcntl.ioctl(self.fd, MON_IOCT_RING_SIZE, 1 << 20)
+        self.records, self.stop = [], threading.Event()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        return self
+
+    def _read(self):
+        while not self.stop.is_set():
+            if not select.select([self.fd], [], [], 0.2)[0]:
+                continue
+            with contextlib.suppress(BlockingIOError):
+                while not self.stop.is_set():
+                    record = os.read(self.fd, 1 << 20)
+                    if len(record) >= 48 and record[11] == self.device:
+                        self.records.append(record)
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.reader.join(timeout=20)
+        os.close(self.fd)
+
+
+def test_keys(ctx, name, results_dir, security):
+    encryption, station_mode, key = {
+        'ccmp': ('psk2+ccmp', 'ccmp', ctx.key),
+        'wpa-tkip': ('psk+tkip', 'wpa-tkip', ctx.key),
+        'wpa2-tkip': ('psk2+tkip', 'wpa2-tkip', ctx.key),
+        'wep40': ('wep-open', 'wep', ctx.key[:5]),
+        'wep104': ('wep-open', 'wep', ctx.key[:13]),
+    }[security]
+    ctx.router.access_point(ctx.ssid, key, encryption=encryption,
+                            rekey=30 if security == 'ccmp' else None)
+    station = Station(name, ctx.ssid, key, ctx.host_ip, results_dir, station_mode)
+    station.start()
+    phy = 'phy' + re.search(r'wiphy (\d+)', ns('iw', 'dev', station.name, 'info').stdout).group(1)
+    # Long enough for two group renewals with CCMP.
+    end = time.monotonic() + (75 if security == 'ccmp' else 20)
+    pings = [0, 0]
+    with UsbCapture() as capture, Broadcasts(station.host_ip):
+        while time.monotonic() < end:
+            pings[0] += 10
+            pings[1] += station.ping(10)
+    stats = key_evidence(usb_transfers(capture.records, capture.bus, capture.device))
+    if stats['station_slot'] is None or not stats['rx_unicast']:
+        raise RuntimeError(f'capture parsed no protected traffic: {stats}')
+    registers = key_registers(phy, stats['station_slot'])
+    checks = key_verdict(stats, security, registers)
+    return all(checks.values()), {'checks': checks, **stats, **registers,
+                                  'pings': f'{pings[1]} of {pings[0]}'}
+
+
 # ---------------------------------------------- tests under NetworkManager
 
 def nm_link(name, ctx):
@@ -703,17 +1022,48 @@ def suspended_seconds():
 
 
 def freeze(seconds):
+    """Suspend through systemd, with an RTC alarm to wake up again."""
+    print('\a\n>>> THIS COMPUTER WILL SUSPEND IN 20 SECONDS. Save your work. It should wake by '
+          f'itself within {seconds} s.\n>>> Ctrl-C now stops the run.', flush=True)
+    notify('This computer will SUSPEND in 20 seconds',
+           f'Save your work. It should wake by itself within {seconds} s. '
+           'Press Ctrl-C in the test terminal to stop.', urgent=True)
+    time.sleep(20)
+    os.sync()
     before = suspended_seconds()
-    run(['rtcwake', '-m', 'freeze', '-s', str(seconds)], timeout=seconds + 90)
-    time.sleep(1)
+    run(['rtcwake', '-m', 'no', '-s', str(seconds)])
+    run(['systemctl', 'suspend'])
+    wait_for('suspend and resume', lambda: suspended_seconds() - before > 1, 120)
+    time.sleep(3)
+    dismiss_notification()
     return round(suspended_seconds() - before, 1)
+
+
+def detach_if_broken(since):
+    """After a resume: a failing adapter is detached before it can stall networking."""
+    time.sleep(8)
+    if not re.search(r'mt7601u .*(failed:-\d+|resume error)', kernel_log(since)):
+        return False
+    device = usb_device()
+    print('\a\n>>> The adapter failed after resume. UNPLUG it now.', flush=True)
+    notify('Unplug the MT7601U adapter', 'It failed after resume.', urgent=True)
+    if device:
+        with contextlib.suppress(OSError):
+            (DRIVER / 'unbind').write_text(f'{device.name}:1.0')
+    wait_for('unplug', lambda: not usb_device(), 600)
+    dismiss_notification()
+    return True
 
 
 def test_suspend(ctx, name):
     cycles = []
     for _ in range(1 if ctx.smoke else 3):
         wait_for('ping before suspend', lambda: nm_link(name, ctx)['ping'], 60)
+        since = time.time()
         slept = freeze(30)
+        if detach_if_broken(since):
+            cycles.append({'slept_s': slept, 'adapter_failed': True, 'pings_of_20': 0})
+            break
         resumed = time.monotonic()
         try:
             wait_for('adapter', interface, 30)
@@ -724,6 +1074,167 @@ def test_suspend(ctx, name):
             cycle = {'slept_s': slept, 'error': str(error), 'pings_of_20': 0}
         cycles.append(cycle)
     return all(c['pings_of_20'] >= 19 for c in cycles), {'cycles': cycles}
+
+
+# ------------------------------------------- USB suspend of the adapter only
+
+DRIVER = Path('/sys/bus/usb/drivers/mt7601u')
+
+
+def firmware_answers():
+    """Chip revision and the firmware-running mailbox, or the USB error."""
+    try:
+        return {'chip': f'{register_read(0x0000):08x}', 'mcu_com_reg0': register_read(0x0730)}
+    except (OSError, TypeError) as error:
+        return {'error': str(error)}
+
+
+def test_usb_suspend(ctx, name, results_dir):
+    """Suspend and resume only the adapter's USB port; this computer stays awake."""
+    device = usb_device()
+    interface_id = f'{device.name}:1.0'
+    power = device / 'power'
+    number = (device / 'devnum').read_text().strip()
+    data = {'before': firmware_answers()}
+    if 'error' in data['before']:
+        raise RuntimeError(f'no register access before suspending: {data["before"]}')
+    # As on system suspend, the driver shuts the radio down first.
+    (DRIVER / 'unbind').write_text(interface_id)
+    time.sleep(3)
+    saved = {n: (power / n).read_text().strip() for n in ('control', 'autosuspend_delay_ms')}
+    try:
+        (power / 'autosuspend_delay_ms').write_text('0')
+        (power / 'control').write_text('auto')
+        try:
+            wait_for('port suspend', lambda: (power / 'runtime_status').read_text().strip()
+                     == 'suspended', 20)
+        except Fail as error:
+            return None, {**data, 'not_run': f'the port did not suspend: {error}'}
+        time.sleep(10)
+        with contextlib.suppress(OSError):
+            (power / 'control').write_text('on')
+        time.sleep(3)
+    finally:
+        for key, value in saved.items():
+            with contextlib.suppress(OSError):
+                (power / key).write_text(value)
+    data['after'] = [firmware_answers() for _ in range(3)]
+    same = usb_device() is not None and (device / 'devnum').exists() and (
+        device / 'devnum').read_text().strip() == number
+    data['same_device'] = same
+    ok = same and all(a.get('mcu_com_reg0') == 1 for a in data['after'])
+    if not ok:
+        # Do not rebind: the driver would keep polling a silent adapter.
+        print('\a\n>>> The adapter did not come back. UNPLUG it now.', flush=True)
+        notify('Unplug the MT7601U adapter', 'It did not come back from USB suspend.',
+               urgent=True)
+        wait_for('unplug', lambda: not usb_device(), 600)
+        dismiss_notification()
+        return False, data
+    try:
+        (DRIVER / 'bind').write_text(interface_id)
+    except OSError:
+        data['rebind'] = 're-enumerated (descriptors differ from BootROM)'
+        time.sleep(3)
+    station = Station(wait_interface(), ctx.ssid, ctx.key, ctx.host_ip, results_dir)
+    station.start()
+    data['pings_of_10'] = station.ping(10)
+    return data['pings_of_10'] >= 9, data
+
+
+# ------------------------------------- device suspend without sleeping
+
+PM_TEST = Path('/sys/power/pm_test')
+PM_DELAY = Path('/sys/module/suspend/parameters/pm_test_delay')
+
+
+def save_firmware_log(results_dir, data):
+    log_ring = firmware_log()
+    if log_ring:
+        (results_dir / 'firmware.log').write_text(log_ring)
+        data['firmware_saw'] = {k: log_ring.count(k) for k in
+                                ('Suspend!', 'ResumeIRQ', 'power: sleep mode=', 'power: wake',
+                                 'power: resume interrupt', 'power: host back')}
+
+
+def post_mortem(results_dir, data):
+    """The log stays in the adapter's RAM. See whether a port reset revives it."""
+    try:
+        data['port_reset_reenumerated'] = usb_reset()
+    except (OSError, TypeError) as error:
+        data['port_reset_error'] = str(error)
+    time.sleep(3)
+    data['after_port_reset'] = firmware_answers()
+    save_firmware_log(results_dir, data)
+    # A reset may have rebound the driver; detach it again.
+    device = usb_device()
+    if device:
+        with contextlib.suppress(OSError):
+            (DRIVER / 'unbind').write_text(f'{device.name}:1.0')
+
+
+def test_pm(ctx, name, results_dir):
+    """Run the kernel's full device suspend and resume, without entering sleep."""
+    name = nm_connect(ctx, name)
+    device = usb_device()
+    interface_id = f'{device.name}:1.0'
+    ctx.state['pm_test'] = PM_DELAY.read_text().strip()
+    ctx.state.save()
+    print('\a\n>>> In 20 seconds all devices are suspended and resumed. The screen may go '
+          'black for about 30 seconds. Save your work.', flush=True)
+    notify('Device suspend test in 20 seconds',
+           'The screen may go black for about 30 seconds. Save your work.', urgent=True)
+    time.sleep(20)
+    os.sync()
+    since = time.time()
+    try:
+        PM_TEST.write_text('platform')
+        PM_DELAY.write_text('30')
+        run(['systemctl', 'suspend'])
+        wait_for('resume', lambda: 'PM: suspend exit' in kernel_log(since), 150)
+    finally:
+        PM_TEST.write_text('none')
+        PM_DELAY.write_text(ctx.state['pm_test'])
+    dismiss_notification()
+    resumed = time.monotonic()
+    interface_name = name
+
+    def failing():
+        return re.search(r'mt7601u .*(failed:-\d+|resume error)', kernel_log(since))
+
+    time.sleep(8)
+    data = {'firmware': firmware_answers()}
+    if 'error' not in data['firmware'] and not failing():
+        try:
+            wait_for('ping after resume',
+                     lambda: failing() or nm_link(interface_name, ctx)['ping'], 90)
+            if not failing():
+                data['pings_of_20'] = count_pings(interface_name, ctx.router.address)
+                # Timeouts can start late: watch until 90 s after resume.
+                with contextlib.suppress(Fail):
+                    wait_for('late failure', failing, 90 - (time.monotonic() - resumed), 3)
+        except Fail as error:
+            data['no_connection'] = str(error)
+    text = kernel_log(since)
+    data['usb_errors'] = len(re.findall(r'mt7601u .*failed:-\d+', text))
+    data['resume_error'] = 'resume error' in text
+    broken = (data['usb_errors'] or data['resume_error'] or 'error' in data['firmware']
+              or 'no_connection' in data)
+    if not broken:
+        save_firmware_log(results_dir, data)
+        return data.get('pings_of_20', 0) >= 19, data
+    print('\a\n>>> The adapter is misbehaving; detaching its driver. If the computer freezes, '
+          'UNPLUG it.', flush=True)
+    notify('MT7601U test failed', 'If the computer freezes, unplug the adapter.', urgent=True)
+    save_firmware_log(results_dir, data)
+    with contextlib.suppress(OSError):
+        (DRIVER / 'unbind').write_text(interface_id)
+    post_mortem(results_dir, data)
+    print('\a\n>>> UNPLUG the adapter now.', flush=True)
+    notify('Unplug the MT7601U adapter', 'It failed the device suspend test.', urgent=True)
+    wait_for('unplug', lambda: not usb_device(), 600)
+    dismiss_notification()
+    return False, data
 
 
 # ----------------------------------------------------------- Wake on WLAN
@@ -763,8 +1274,10 @@ def test_wow(ctx, name, results_dir, rekey):
             ctx.router.sh(f'(sleep 15; etherwake -b -i br-lan 02:11:22:33:44:55; '
                           f'sleep {magic_at - 15}; etherwake -i br-lan {mac}; sleep 3; '
                           f'etherwake -i br-lan {mac}) </dev/null >/dev/null 2>&1 &')
+            since = time.time()
             slept = freeze(alarm)
-            time.sleep(8)
+            if detach_if_broken(since):
+                return False, {'slept_s': slept, 'adapter_failed': True}
         finally:
             monitor.terminate()
             monitor.wait(timeout=10)
@@ -886,13 +1399,15 @@ def recovered(ctx):
 class Context:
     def __init__(self, args, state):
         self.args, self.state, self.smoke = args, state, args.smoke
+        self.wired = None  # interface towards the router, set by preflight
         self.router = Router(args.router)
         self.results_dir = QUAL / ('results-smoke' if args.smoke else 'results')
         self.results_file = self.results_dir / 'results.json'
         self.results = (json.loads(self.results_file.read_text())
                         if self.results_file.exists() and not args.rerun else {})
         if args.retry_failed:
-            self.results = {k: v for k, v in self.results.items() if v['status'] != 'FAIL'}
+            self.results = {k: v for k, v in self.results.items() if v['status'] not in ('FAIL', 'HUNG')}
+        self.supersede(args.redo)
         self.ssid = state.setdefault('ssid', 'mtqual-' + secrets.token_hex(3))
         self.key = state.setdefault('key', secrets.token_hex(8))
 
@@ -900,6 +1415,19 @@ class Context:
     def host_ip(self):
         return wait_for('wired link to the router',
                         lambda: wired_route(self.router.address), 90)[1]
+
+    def supersede(self, test_ids):
+        """Forget named results so they run again, keeping the old records."""
+        history = self.results_dir / 'superseded.json'
+        old = json.loads(history.read_text()) if history.exists() else []
+        known = set(self.results) | {record['test'] for record in old}
+        unknown = [i for i in test_ids if i not in known]
+        if unknown:
+            raise SystemExit(f'no result to redo for: {", ".join(unknown)}')
+        present = [i for i in test_ids if i in self.results]
+        if present:
+            old += [{'test': i, **self.results.pop(i)} for i in present]
+            history.write_text(json.dumps(old, indent=1))
 
     def duration(self, full, smoke):
         return smoke if self.smoke else full
@@ -913,10 +1441,13 @@ class Context:
         self.results_file.write_text(json.dumps(self.results, indent=1))
         log(f'{status:7} {test_id}')
 
-    def test(self, test_id, function):
+    def test(self, test_id, function, may_hang=False):
         """Run one test; a failure never stops the series."""
         if not self.pending([test_id]):
             return
+        if may_hang:
+            self.record(test_id, 'HUNG', {'note': 'the host did not come back from this test'})
+            os.sync()
         directory = self.results_dir / test_id
         directory.mkdir(parents=True, exist_ok=True)
         log(f'start   {test_id}')
@@ -929,15 +1460,28 @@ class Context:
             status, data = 'FAIL', {'error': str(error)}
         except Exception as error:  # harness problem, not a firmware result
             status, data = 'ERROR', {'error': repr(error)}
+        except BaseException:  # stopped by the user, not hung
+            if may_hang:
+                del self.results[test_id]
+                self.results_file.write_text(json.dumps(self.results, indent=1))
+            raise
         text = kernel_log(since)
         (directory / 'kernel.log').write_text(text)
         data['kernel_errors'] = kernel_errors(text)
+        # Reboot and suspend tests take the link down on purpose.
+        if (status == 'FAIL' and self.wired
+                and not re.search(r'\.reboot|\.suspend|^(pm|wow)\.', test_id)
+                and f'{self.wired}: Link is Down' in text):
+            status = 'ERROR'
+            data['invalid'] = 'the wired link to the router dropped during this test'
         self.record(test_id, status, data)
 
 
 def station_series(ctx, image):
     colds = [f'station.{image}.cold{n}' for n in range(1, 2 if ctx.smoke else 4)]
-    names = ('recovery', 'soak') if ctx.smoke else ('recovery', 'soak', 'idle', 'suspend')
+    names = ('recovery', 'soak') if ctx.smoke else ('recovery', 'soak', 'idle')
+    suspends = ctx.args.suspend_tests and not ctx.smoke
+    names += ('suspend',) if suspends else ()
     later = [f'station.{image}.{n}' for n in names]
     reboots = [f'station.{image}.reboot{n}' for n in range(1, 2 if ctx.smoke else 4)]
     kinds = () if ctx.smoke else ('wpa-tkip', 'wpa2-tkip', 'wep40', 'wep104')
@@ -966,6 +1510,17 @@ def station_series(ctx, image):
                 ctx.record(test_id, 'ERROR', {'error': f'no cold start: {error}'})
             return
 
+    suspend_id = f'station.{image}.suspend'
+    if suspends and ctx.pending([suspend_id]):
+        # Before the long tests, so that a suspend failure shows early.
+        ctx.router.access_point(ctx.ssid, ctx.key)
+        ctx.test(suspend_id, lambda d: test_suspend(ctx, nm_connect(ctx, booted['name'])),
+                 may_hang=True)
+        run(['nmcli', 'connection', 'delete', NM_PROFILE], check=False)
+        if ctx.results.get(suspend_id, {}).get('status') != 'PASS':
+            log(f'stopping {image} station tests: suspend did not pass')
+            return
+
     def connected(function):
         def inner(directory):
             ctx.router.access_point(ctx.ssid, ctx.key)
@@ -987,22 +1542,19 @@ def station_series(ctx, image):
             return test_cipher(ctx, wait_interface(), directory, cipher)
         ctx.test(test_id, run_cipher)
 
-    suspend_id = f'station.{image}.suspend'
-    if ctx.pending(reboots + ([] if ctx.smoke else [suspend_id])):
+    if ctx.pending(reboots):
         ctx.router.access_point(ctx.ssid, ctx.key)
         for number, test_id in enumerate(reboots, 1):
             # The last reboot also moves the AP to another channel.
             channel = 11 if number == len(reboots) else 6
             ctx.test(test_id, lambda d, c=channel: test_router_reboot(
                 ctx, nm_connect(ctx, booted['name']), c))
-        if not ctx.smoke:
-            ctx.router.access_point(ctx.ssid, ctx.key)
-            ctx.test(suspend_id, lambda d: test_suspend(ctx, nm_connect(ctx, booted['name'])))
         run(['nmcli', 'connection', 'delete', NM_PROFILE], check=False)
 
 
 def patched_series(ctx, image):
-    wow = [] if image == 'imilab' or ctx.smoke else [f'wow.{image}.magic', f'wow.{image}.rekey']
+    wow = ([f'wow.{image}.magic', f'wow.{image}.rekey']
+           if ctx.args.suspend_tests and image != 'imilab' and not ctx.smoke else [])
     aps = [f'ap.repo.{image}']
     upstream = f'ap.upstream.{image}'
     if not ctx.smoke:
@@ -1033,13 +1585,69 @@ def patched_series(ctx, image):
         return test_ap(ctx, current(), directory)
 
     if f'wow.{image}.magic' in todo:
-        ctx.test(f'wow.{image}.magic', lambda d: test_wow(ctx, current(), d, rekey=False))
+        ctx.test(f'wow.{image}.magic', lambda d: test_wow(ctx, current(), d, rekey=False),
+                 may_hang=True)
     if f'wow.{image}.rekey' in todo:
-        ctx.test(f'wow.{image}.rekey', lambda d: test_wow(ctx, current(), d, rekey=True))
+        ctx.test(f'wow.{image}.rekey', lambda d: test_wow(ctx, current(), d, rekey=True),
+                 may_hang=True)
     if f'ap.repo.{image}' in todo:
         ctx.test(f'ap.repo.{image}', lambda d: test_ap(ctx, current(), d))
     if upstream in todo:
         ctx.test(upstream, upstream_ap)
+
+
+def keys_series(ctx, image):
+    kinds = ('ccmp',) if ctx.smoke else ('ccmp', 'wpa-tkip', 'wpa2-tkip', 'wep40', 'wep104')
+    todo = ctx.pending([f'keys.{image}.{k}' for k in kinds])
+    if not todo:
+        return
+    if not Path('/sys/module/usbmon').exists():
+        ctx.state['usbmon_loaded'] = True
+        ctx.state.save()
+        run(['modprobe', 'usbmon'])
+        run(['udevadm', 'settle'], check=False)
+    load_module('intree', ctx.state)
+    ctx.router.access_point(ctx.ssid, ctx.key)
+    try:
+        cold_start(image)
+    except Fail as error:
+        for test_id in todo:
+            ctx.record(test_id, 'ERROR', {'error': f'no cold start: {error}'})
+        return
+    for test_id in todo:
+        def run_keys(directory, security=test_id.rsplit('.', 1)[1]):
+            netns_destroy()
+            return test_keys(ctx, wait_interface(), directory, security)
+        ctx.test(test_id, run_keys)
+
+
+def usb_suspend_series(ctx, image):
+    test_id = f'usbsuspend.{image}'
+    if not ctx.pending([test_id]):
+        return
+    load_module('intree', ctx.state)
+    ctx.router.access_point(ctx.ssid, ctx.key)
+    try:
+        name = cold_start(image)
+    except Fail as error:
+        ctx.record(test_id, 'ERROR', {'error': f'no cold start: {error}'})
+        return
+    ctx.test(test_id, lambda directory: test_usb_suspend(ctx, name, directory))
+
+
+def pm_series(ctx, image):
+    test_id = f'pm.{image}'
+    if not ctx.pending([test_id]):
+        return
+    load_module('intree', ctx.state)
+    ctx.router.access_point(ctx.ssid, ctx.key)
+    try:
+        name = cold_start(image)
+    except Fail as error:
+        ctx.record(test_id, 'ERROR', {'error': f'no cold start: {error}'})
+        return
+    ctx.test(test_id, lambda directory: test_pm(ctx, name, directory), may_hang=True)
+    run(['nmcli', 'connection', 'delete', NM_PROFILE], check=False)
 
 
 def summary(ctx):
@@ -1061,6 +1669,24 @@ def wired_route(router):
     return match.group(1), match.group(2)
 
 
+def await_router(router, timeout=90):
+    """Wait for a cable just plugged in or a router still booting."""
+    address = router.address
+    if not wired_route(address) or not router.alive():
+        log(f'waiting up to {timeout} s for {address} on the wired port...')
+    try:
+        wired = wait_for('wired route', lambda: wired_route(address), timeout, 2)
+    except Fail:
+        raise SystemExit(f'no wired path to {address}: is the router powered, the cable '
+                         'plugged in, and does the wired port have an address in its subnet? '
+                         'See: ip -br addr')
+    try:
+        wait_for('SSH', router.alive, timeout, 3)
+    except Fail:
+        raise SystemExit(f'{address} is on {wired[0]} but SSH to root@{address} fails')
+    return wired
+
+
 def head_commit():
     head = (ROOT / '.git' / 'HEAD').read_text().strip()
     if not head.startswith('ref: '):
@@ -1080,7 +1706,7 @@ def source_hash():
 
 def preflight(ctx):
     for tool in ('iw', 'ip', 'wpa_supplicant', 'wpa_cli', 'busybox', 'iperf3', 'hostapd',
-                 'dnsmasq', 'rtcwake', 'ssh', 'nmcli', 'journalctl'):
+                 'dnsmasq', 'rtcwake', 'systemctl', 'ssh', 'nmcli', 'journalctl'):
         if not shutil.which(tool):
             raise SystemExit(f'missing host tool: {tool}')
     for image in ctx.args.images:
@@ -1090,11 +1716,7 @@ def preflight(ctx):
         raise SystemExit(f'missing module: {REPO_KO}')
     if not usb_device():
         raise SystemExit('MT7601U adapter is not plugged in')
-    wired = wired_route(ctx.router.address)
-    if not wired:
-        raise SystemExit(f'{ctx.router.address} must be reached over Ethernet')
-    if not ctx.router.alive():
-        raise SystemExit(f'cannot SSH to root@{ctx.router.address}')
+    wired = await_router(ctx.router)
     for label, check in (('etherwake', 'which etherwake'), ('iperf3', 'which iperf3'),
                          ('wireless.radio0', 'uci -q get wireless.radio0'),
                          ('wireless.default_radio0', 'uci -q get wireless.default_radio0'),
@@ -1111,7 +1733,15 @@ def preflight(ctx):
     if ctx.args.upstream_ko:
         facts['upstream_module_sha256'] = sha256(ctx.args.upstream_ko)
     ctx.results_dir.mkdir(parents=True, exist_ok=True)
-    (ctx.results_dir / 'environment.json').write_text(json.dumps(facts, indent=1))
+    record = ctx.results_dir / 'environment.json'
+    if record.exists() and not ctx.args.rerun:
+        earlier = json.loads(record.read_text())
+        # Results are only comparable if each image is still the one tested before.
+        for image, info in earlier.get('images', {}).items():
+            if facts['images'].setdefault(image, info) != info:
+                raise SystemExit(f'{image} changed since the earlier results; use --rerun')
+    record.write_text(json.dumps(facts, indent=1))
+    ctx.wired = wired[0]
     log(f'router: {" / ".join(release[:2])}; wired peer {wired[1]} on {wired[0]}')
 
 
@@ -1190,12 +1820,20 @@ def restore(state, router_address):
             wait_for('router SSH', device.alive, 150, 3)
             device.restore()
         step('router', router)
+    if 'pm_test' in state:
+        step('pm_test', lambda: (PM_TEST.write_text('none'),
+                                 PM_DELAY.write_text(state['pm_test'])))
+    if state.get('usbmon_loaded'):
+        step('usbmon', lambda: run(['modprobe', '-r', 'usbmon'], check=False))
     shutil.rmtree(RUN, ignore_errors=True)
     if problems:
         print('RESTORE INCOMPLETE, fix and rerun with --restore:\n  ' + '\n  '.join(problems))
+        notify('Test run ended: RESTORE INCOMPLETE', 'See the terminal.', urgent=True, keep=True)
         return False
     STATE_FILE.unlink(missing_ok=True)
     print('\a>>> Restored. Replug the adapter once to load your original firmware.')
+    notify('Test run ended, settings restored',
+           'Replug the adapter once to load your original firmware.', keep=True)
     return True
 
 
@@ -1220,32 +1858,54 @@ Images: {', '.join(args.images)}""")
         return
     for image in args.images:
         if 'station' in args.only:
+            extra = ', 3 suspends' if args.suspend_tests else ''
             print(f'  [{image}] in-tree driver: 3 cold starts (3 replugs), recovery, 15 min soak '
-                  'with rekey, 10 min idle, TKIP/WEP, 3 router reboots, 3 suspends')
+                  f'with rekey, 10 min idle, TKIP/WEP, 3 router reboots{extra}')
+        if 'usbsuspend' in args.only:
+            print(f'  [{image}] suspend only the adapter USB port (1 replug); the computer '
+                  'stays awake')
+        if 'pm' in args.only:
+            print(f'  [{image}] suspend and resume all devices without sleeping (1 replug)')
+        if 'keys' in args.only:
+            print(f'  [{image}] hardware-key evidence (1 replug): CCMP across group renewals, '
+                  'TKIP, WEP; USB capture in memory')
         if 'patched' in args.only:
-            wow = '' if image == 'imilab' else 'Wake on WLAN (suspends this host), '
+            wow = ('Wake on WLAN (suspends this host), '
+                   if args.suspend_tests and image != 'imilab' else '')
             print(f'  [{image}] patched driver (1 replug): {wow}AP mode, repo and upstream patch')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--router', default='192.168.2.1')
-    parser.add_argument('--images', nargs='+', choices=IMAGES, default=list(IMAGES))
-    parser.add_argument('--only', nargs='+', choices=('station', 'patched'),
-                        default=['station', 'patched'])
+    parser.add_argument('--images', nargs='+', choices=IMAGES, default=CANDIDATES)
+    parser.add_argument('--only', nargs='+',
+                        choices=('station', 'keys', 'patched', 'usbsuspend', 'pm'),
+                        default=['station', 'keys', 'patched'])
     parser.add_argument('--upstream-ko', type=Path, help='module built from the upstream series')
     parser.add_argument('--smoke', action='store_true', help='short run of one image')
     parser.add_argument('--rerun', action='store_true', help='ignore earlier results')
-    parser.add_argument('--retry-failed', action='store_true', help='repeat FAIL results')
+    parser.add_argument('--retry-failed', action='store_true', help='repeat FAIL and HUNG results')
+    parser.add_argument('--suspend-tests', action='store_true',
+                        help='also run the suspend and Wake on WLAN tests; they suspend this '
+                             'computer and one such run locked it up')
+    parser.add_argument('--redo', nargs='+', default=[], metavar='TEST',
+                        help='run these tests again, for example after a power cut')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--test-notification', action='store_true',
+                        help='send one desktop notification and exit')
     parser.add_argument('--restore', action='store_true')
     args = parser.parse_args()
-    if args.smoke and args.images == list(IMAGES):
+    if args.smoke and args.images == CANDIDATES:
         args.images = ['verbose']
     if args.upstream_ko:
         args.upstream_ko = args.upstream_ko.resolve()
     if args.dry_run:
         return plan(args)
+    if args.test_notification:
+        sent = notify('MT7601U test notification', 'Prompts and warnings will look like this.')
+        print('sent' if sent else 'could not send a desktop notification')
+        return None if sent else 1
     if os.geteuid():
         raise SystemExit('run with sudo (or use --dry-run)')
     os.umask(0o022)
@@ -1264,8 +1924,16 @@ def main():
     try:
         prepare(ctx)
         for image in args.images:
+            if 'usbsuspend' in args.only:
+                usb_suspend_series(ctx, image)
+            if 'pm' in args.only:
+                pm_series(ctx, image)
+        for image in args.images:
             if 'station' in args.only:
                 station_series(ctx, image)
+        for image in args.images:
+            if 'keys' in args.only:
+                keys_series(ctx, image)
         for image in args.images:
             if 'patched' in args.only:
                 patched_series(ctx, image)

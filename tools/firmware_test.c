@@ -500,6 +500,26 @@ static void test_power(void)
 	       WLAN_REG(0x720u) == 0x77u && WLAN_REG(0x3Cu) == 0 &&
 	       !power.fast_delay);
 
+	/* USB suspend uses light sleep where the default mode is deep sleep:
+	 * only light sleep programs SYS+0x38. The host returning ends it. */
+	mt7601u_power_set_mode(5);
+	mt7601u_power_usb_suspend();
+	SYS_REG(0x38u) = 0;
+	mt7601u_power_service();
+	assert((SYS_REG(0x38u) & 0x1fffu) != 0u);
+	assert(mt7601u_power_mode() == 5);
+	{
+		uint32_t returns = host_returns;
+
+		mt7601u_power_usb_resume();
+		mt7601u_power_usb_resume();
+		assert(host_returns == returns + 1u);
+	}
+	SYS_REG(0x38u) = 0;
+	WLAN_REG(0x1004u) = 0;
+	mt7601u_power_service();
+	assert(SYS_REG(0x38u) == 0 && WLAN_REG(0x1004u) == 0);
+
 	/* USB suspend sleeps in the FUN_SET 3 mode unless WoW is on; an
 	 * unknown mode returns without sleeping but still re-enables MAC. */
 	mt7601u_power_set_mode(9);

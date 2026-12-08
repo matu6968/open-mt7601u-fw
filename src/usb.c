@@ -1451,6 +1451,10 @@ void mt7601u_usb_irq(struct mt7601u_runtime *runtime)
 			&& (SYS_INT_STATUS & 4u) != 0u
 			) ||
 		    (vendor_setup && signature != runtime->usb_last_setup_signature)) {
+			/* Only a SETUP flagged by the hardware ends a suspend, not
+			 * a stale packet noticed by its changed contents. */
+			if ((usb_cmd & 1u) != 0u && (SYS_INT_STATUS & 4u) != 0u)
+				mt7601u_power_usb_resume();
 			mt7601u_usb_capture_setup(runtime, signature);
 			runtime->service_progress++;
 		}
@@ -1480,6 +1484,8 @@ void mt7601u_usb_dispatch_interrupt(struct mt7601u_runtime *runtime)
 	 * suppressing capture here leaves a FIFO-not-ready retry stuck forever. */
 	if ((event_status & 1u) != 0u) {
 		mt7601u_usb_capture_setup(runtime, 0u);
+		/* A request from the host: the bus is no longer suspended. */
+		mt7601u_power_usb_resume();
 		runtime->service_progress++;
 	}
 	if ((event_status & 8u) != 0u) {

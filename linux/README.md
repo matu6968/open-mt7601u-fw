@@ -13,6 +13,10 @@ The MAC beacon programming approach is based on the published Linux
 This patch concentrates on one 2.4 GHz AP and uses the existing key and
 station management paths.
 
+AP support has also been submitted to wireless-next, most recently as a
+four-patch v2 on 2026-11-08. No merge was found as of 2026-12-08, and this
+repository's patch has not been tested against that series.
+
 ## Build and select the module
 
 Pass a local Linux Git checkout with the `v7.0` tag and install headers for
@@ -84,6 +88,10 @@ little-endian status word. The base value is `0x574f5700`. Bit 0 reports
 a magic-packet wake and bit 1 reports that RX is routed to the firmware.
 An eight-byte read includes a second word counting frames received by the
 firmware while the port was suspended. See the [hardware results](../QUALIFICATION.md).
+
+The patch does not send the pairwise keys and replay counter to the firmware
+and does not implement `set_rekey_data`. If the AP renews the group key while
+the host sleeps, the firmware cannot answer it.
 
 ## LED indicator
 

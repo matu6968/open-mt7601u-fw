@@ -41,6 +41,7 @@ Addresses are ILM addresses verified against the NDS32 disassembly.
 | buffer[1]..buffer[6] | `0xc93c`-`0xc98c` | `0xb3ea`-`0xb42a` | Power-saving command (20) function `0x34`: the advanced power-saving parameters after normalization |
 | stop advanced power-saving | `0xc99c` | `0xb48c` | Power-saving command (20) function `0x35` |
 | power: sleep mode=, power: wake | none | none | Native: around each MCU sleep, from a command or while USB is suspended |
+| power: host back | none | none | Native: a host request or bus reset ended a USB suspend |
 | MessageToMe, BMC, DtimCnt, Dtim | `0xc4b8` | `0x2e64` | Advanced power saving, TIM mode: each beacon TIM from our BSS. The AID comes from WoW config type 2 |
 | [Beacon U2M wakeup] | `0xc424` | `0x2a24` | TIM mode: the beacon announces unicast traffic for us while RX is routed to the MCU; a PM=0 null frame follows |
 | SendNullFrame, apiQU_Dequeue fail! | `0xc4e8`, `0xc698` | `0x346a` | A null frame found the CPU TX ring busy and was dropped |

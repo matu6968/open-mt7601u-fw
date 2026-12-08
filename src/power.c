@@ -101,6 +101,9 @@ static struct {
 	uint8_t null_seq;
 } power = { .mode = 5u };
 
+/* Times a host request or bus reset ended a USB suspend. */
+static volatile uint32_t host_returns;
+
 static uint32_t irq_save(void)
 {
 #ifdef __NDS32__
@@ -640,6 +643,8 @@ void mt7601u_power_usb_suspend(void)
 
 void mt7601u_power_usb_resume(void)
 {
+	if (power.usb_suspended)
+		host_returns++;
 	power.usb_suspended = 0u;
 }
 
@@ -652,6 +657,14 @@ void mt7601u_power_service(void)
 
 	power.request = 0u;
 	irq_restore(psw);
+	{
+		static uint32_t reported;
+
+		if (reported != host_returns) {
+			reported = host_returns;
+			mt7601u_log_printf("power: host back %u\n", reported);
+		}
+	}
 	if (request) {
 		power_sleep(mode, time);
 		return;
@@ -661,7 +674,11 @@ void mt7601u_power_service(void)
 	if (((SYS_REG(0u) >> 16) != 0x7610u ||
 	     (SYS_REG(0x104u) & 0x00100000u) != 0u) &&
 	    power.usb_suspended && !mt7601u_wow_enabled() && !power.advanced)
-		power_sleep(power.mode, 0u);
+		/* IMILAB sleeps here in mode 5 by default. This firmware then
+		 * cannot answer once the host resumes, so use light sleep. A
+		 * plain resume raises no event here: the host's next request
+		 * ends the suspend (see usb.c). */
+		power_sleep(power.mode == 5u ? 1u : power.mode, 0u);
 	/* Woken by the wake timer in window mode: open the next window. */
 	if (power.window_wake) {
 		power.window_wake = 0u;

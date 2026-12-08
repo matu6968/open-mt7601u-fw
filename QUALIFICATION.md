@@ -2,7 +2,11 @@
 
 The standalone source and offline checks are available. Both candidate
 images carried live 2.4 GHz WPA2-PSK/CCMP traffic on the same phone hotspot.
-The full hardware release gate remains pending.
+The [2026-12-08 hardware series](#hardware-series-2026-12-08) covers the
+release gate for the images from commit `6449248`, with an OpenWrt access point
+in place of the phone hotspot. Those images fail system suspend. Fixed images
+pass the kernel's device suspend test, and the series is being repeated on
+them.
 
 The hardware series uses unmodified IMILAB as a control against the same
 phone and LAN traffic peer. Each candidate needs three clean cold starts
@@ -24,9 +28,8 @@ and toolchain passed `make check`, `check_efuse_layout.py` and
 single scan, association and kernel-log comparison has been run on hardware,
 with the verbose image built with GCC 16.2.1 and `-flto` (35,824 bytes, build
 time 202311142213). It loaded, ran, read the EEPROM and associated, and the
-upload stage was about 3.5 ms faster than the previous image. They are not
-qualified: the series above has not been repeated, and the quiet LTO image and
-the non-LTO builds have not been run on hardware.
+upload stage was about 3.5 ms faster than the previous image. The LTO images
+were tested again on 2026-12-08. Non-LTO builds have not been run on hardware.
 
 | Image | SHA-256 |
 | --- | --- |
@@ -127,3 +130,132 @@ six for the utility's bundled sample. The 512-byte physical dump matched
 before and after both dry runs. This run exercised readout and planning.
 The utility's bundled kernel module failed to build against the current
 kernel headers with mac80211 callback signature mismatches.
+
+## Hardware series, 2026-12-08
+
+Run with [`tools/qualify.py`](tools/qualify.py) on one `148f:7601` adapter
+(silicon revision `76010001`) and Linux `7.0.0-44-generic` with the in-tree
+`mt7601u` driver (srcversion `55B6E51E1EB4C388D831423`). The access point and
+station-mode peer was a TP-Link TL-WR802N v2 running OpenWrt 19.07-SNAPSHOT
+(`r11436-1da2e82c11`), wired to the host. The adapter ran in its own network
+namespace except where NetworkManager is named, so test traffic crossed the
+air. Unmodified IMILAB firmware was the control.
+
+The images come from commit `6449248` with GCC 16.2.1, binutils 2.47 and LTO.
+A clean export of that commit reproduces them byte for byte with
+`SOURCE_DATE_EPOCH=1796725305`.
+
+| Image | Bytes | SHA-256 |
+| --- | --- | --- |
+| Quiet | 35,412 | `1beabd9518b70b05604b0ae76a96b2a4c0cb569d79d718e8cfabfb44c5864e66` |
+| Verbose | 40,692 | `19d1e08462270f95330941af5d877268d828edcd310b2525e8486333e91ad77a` |
+| IMILAB control | 52,168 | `12eb2478002d9f00c2ce948c9ed3d0ec9bf957c603035bcc092af17d49b9b6c4` |
+
+A flow passes at 3.75 Mbps or more (no rate limit applies to TKIP and WEP), a
+ping check at 19 of 20 replies, and a soak when it also has no disconnect and
+receives at least 80% of broadcasts. Rates are in Mbps.
+
+| Test | Quiet | Verbose | IMILAB |
+| --- | --- | --- | --- |
+| 3 cold starts, TCP upload | 16.3 to 29.4 | 16.8 to 17.4 | 19.0 to 37.3 |
+| 3 cold starts, TCP download | 40.6 to 41.5 | 42.8 to 43.6 | 41.4 to 47.9 |
+| 3 cold starts, UDP at 5 Mbps, both ways | 5.0 | 5.0 | 5.0 |
+| Supplicant reconnect, interface cycle, USB reset | Pass | Pass | Pass |
+| 3 AP reboots under NetworkManager, seconds from loss to ping | 53.8 to 55.8 | 52.7 to 55.7 | 54.8 to 55.8 |
+| 15 min soak, card upload / download | 22.8 / 43.8 | 18.6 / 43.9 | 23.6 / 42.7 |
+| Group key renewals during soak | 15 | 15 | 15 |
+| Broadcasts received during soak | 858 of 916 | 859 of 916 | 864 of 916 |
+| 10 min idle, pings | 60 of 60 | 60 of 60 | 60 of 60 |
+| WPA-TKIP, WPA2-TKIP, WEP40, WEP104, upload | 19.9 to 22.3 | 11.5 to 12.0 | 12.7 to 14.1 |
+| Same four ciphers, download | 3.8 | 3.5 to 3.6 | 3.6 to 3.8 |
+| AP mode 15 min soak, card send / receive | 21.6 / 41.0 | 22.4 / 40.6 | 19.7 / 32.1 |
+| AP mode, 5 client reconnects, seconds | 4.6 to 4.9 | 4.6 to 7.7 | 4.6 to 4.9 |
+| AP mode, 2 AP restarts, seconds | 1.0 | 1.0 | 1.0 |
+
+The last AP reboot of each image also moved the AP from channel 6 to 11. No
+one touched the adapter. AP mode used this repository's
+[driver patches](linux/README.md) (module SHA-256
+`82444a539bf57f042161e66a5a98861b3de23b1b4d3562b8dcc58ea31e28f3e5`), with the
+OpenWrt router as the client.
+
+### Hardware key use
+
+Each image passed WPA2-CCMP, WPA-TKIP, WPA2-TKIP, WEP40 and WEP104, as did the
+control. The check captures the adapter's USB transfers while pings and wired
+broadcasts run:
+
+- every protected data frame the driver sent was still plaintext, so the MAC
+  did the encryption;
+- every protected unicast and broadcast frame from the AP arrived marked as
+  decrypted by the MAC, with a readable payload and no ICV or MIC error;
+- the key table held the expected cipher type (pairwise and shared for CCMP
+  and TKIP, shared for WEP). Key material was not read, and captures were kept
+  in memory only.
+
+| CCMP, frames | Quiet | Verbose | IMILAB |
+| --- | --- | --- | --- |
+| Sent, encrypted by the MAC | 429 of 429 | 428 of 428 | 428 of 428 |
+| Unicast received, decrypted by the MAC | 430 of 430 | 430 of 430 | 433 of 433 |
+| Broadcast received, decrypted by the MAC | 75 of 75 | 78 of 78 | 78 of 78 |
+
+The CCMP run renewed the group key every 30 seconds, and the MAC decrypted
+broadcasts under both group key IDs. The TKIP and WEP runs sent 123 or 124
+frames each (114 for one control WEP104 run), with the same all-frames result.
+
+### Soak attempts that did not pass
+
+The soak row shows the last run of each image, made back to back.
+
+- Verbose, first run: one upload segment measured 3.61 Mbps and upload
+  averaged 6.4 Mbps, with no disconnect. The cause was not identified. The
+  repeat passed.
+- Quiet, first run: the test AP lost power. The adapter reassociated without
+  intervention.
+- Quiet, second run: the Ethernet cable to the AP was unplugged. The
+  transfers completed before that had passed.
+
+Upload rates varied widely between runs for all three images. The verbose
+image was the slowest in the back-to-back soaks and the cipher tests, but not
+in AP mode.
+
+### Found and fixed
+
+At commit `664b4c9` a USB reset or a driver reload made Linux log
+`device firmware changed` and re-enumerate the adapter. IMILAB did not. The
+firmware served fixed descriptors, while BootROM and IMILAB take board fields
+from eFuse. Commit `6449248` applies the same eFuse fields, and the USB reset
+test then kept the device without re-enumeration.
+
+### Suspend failure (open)
+
+The kernel's device suspend test (`pm_test=platform`, which suspends and
+resumes all devices without entering sleep) was run with the adapter connected
+under NetworkManager:
+
+| Image | Result |
+| --- | --- |
+| IMILAB control | Pass, 20 of 20 pings after resume |
+| Verbose (`19d1e084`) | Fail: every USB vendor request returns `-71`, then `resume error -5` |
+| Older open build (`251cc2c4`) | Fail, same errors |
+
+The quiet image was not run. Real suspends with the older build showed the same
+errors and left the host unusable, and one suspend with the verbose image
+locked it up. Suspending only the adapter's USB port did not reproduce the
+failure.
+
+Cause: during USB suspend the MCU slept, and a plain resume raised no event
+that it handled, so it never left the suspended state. A build with light
+sleep showed it still cycling through sleep after the driver had resumed. The
+fix uses light sleep and ends the suspend on the host's next request; a test
+build of it passed the device suspend test. The images above predate the fix,
+and the series is being repeated on the fixed images. With an unfixed build,
+unplug the adapter before suspending.
+
+### Not covered
+- Wake on WLAN was not run. The companion Linux patch does not send WoW config
+  type 2 (the keys), so in-firmware group rekey cannot work with that driver.
+- Radio power saving: the in-tree driver does not advertise `SUPPORTS_PS`, so
+  the idle result says nothing about it.
+- Open networks, WPA3, pairwise key renewal and TKIP MIC failure handling.
+- The upstream AP series.
+- Other adapters and access points.
