@@ -67,10 +67,25 @@ int mt7601u_usb_sof_seen(void)
 	return bus_sof;
 }
 
+/* Register file behind the RF and BBP stubs while test_register_commands runs. */
+static uint8_t bbp_file[256], rf_file[16][64];
+static int register_files, register_fault;
+
 enum mt7601u_rf_bbp_status mt7601u_bbp_write(unsigned reg, uint8_t value)
 {
+	if (register_files) {
+		bbp_file[reg] = value;
+		return MT7601U_RF_BBP_OK;
+	}
 	assert(reg == 47 && value == 17);
 	return MT7601U_RF_BBP_OK;
+}
+
+enum mt7601u_rf_bbp_status mt7601u_bbp_read(unsigned reg, uint8_t *value)
+{
+	assert(register_files);
+	*value = bbp_file[reg];
+	return register_fault ? MT7601U_RF_BBP_INVALID : MT7601U_RF_BBP_OK;
 }
 
 /* Bank-0 RF accesses come from the advanced power-saving wake path. */
@@ -79,6 +94,10 @@ static unsigned rf0_writes, rf_ports_held;
 
 enum mt7601u_rf_bbp_status mt7601u_rf_write(unsigned bank, unsigned reg, uint8_t value)
 {
+	if (register_files) {
+		rf_file[bank][reg] = value;
+		return MT7601U_RF_BBP_OK;
+	}
 	if (bank == 0) {
 		assert(rf_ports_held && rf0_writes < 8);
 		rf0_log[rf0_writes][0] = (uint8_t)reg;
@@ -93,6 +112,10 @@ void mt7601u_rf_bbp_boot_report(void) {}
 
 enum mt7601u_rf_bbp_status mt7601u_rf_read(unsigned bank, unsigned reg, uint8_t *value)
 {
+	if (register_files) {
+		*value = rf_file[bank][reg];
+		return MT7601U_RF_BBP_OK;
+	}
 	assert(rf_ports_held && bank == 0 && reg == 4);
 	*value = 0x01u;
 	return MT7601U_RF_BBP_OK;
@@ -149,6 +172,8 @@ unsigned mt7601u_tssi_kick(uint32_t value)
 
 static unsigned unknown_events, ready_events;
 
+static uint32_t unknown_length = 8;
+
 void mt7601u_log_event(enum mt7601u_log_event event, uint32_t first, uint32_t second)
 {
 	if (event == MT_EVENT_FIRMWARE_READY) {
@@ -157,7 +182,8 @@ void mt7601u_log_event(enum mt7601u_log_event event, uint32_t first, uint32_t se
 		ready_events++;
 		return;
 	}
-	assert(event == MT_EVENT_UNKNOWN_COMMAND && first <= 127 && second == 8);
+	assert(event == MT_EVENT_UNKNOWN_COMMAND && first <= 127 &&
+	       second == unknown_length);
 	unknown_events++;
 }
 
@@ -1209,6 +1235,177 @@ static void test_wow_feature5(void)
 	SYS_INT_ENABLE = 0;
 }
 
+/* Run one host command as the FCE ring delivers it and return the length of
+ * its reply, the status in *status and the reply bytes in reply. */
+static uint32_t command_reply(struct mt7601u_runtime *runtime, uint32_t command,
+		uint8_t *payload, uint16_t length, uint32_t *status, uint8_t *reply)
+{
+	struct mt7601u_fce_state *state = &runtime->fce;
+	uint32_t info, sent = state->count_responses;
+	uint8_t slot;
+
+	drain_response(runtime);
+	slot = state->idx_resp;
+	memset(state->response_payload[slot], 0xee, MT7601U_FCE_RESP_BYTES);
+	execute_command(runtime, (MT7601U_DMA_COMMAND << MT7601U_TXINFO_TYPE_SHIFT) |
+			(command << MT_CMD_TYPE_SHIFT) | 0x50000u | length,
+			payload, length);
+	assert(state->count_responses == sent + 1u);
+	info = load_le32(state->cmd_resp.desc[slot] + 12);
+	assert(((info >> 16) & 0xfu) == 5u && (info & FCE_INFO_SELF_GEN) == 0u);
+	assert((load_le16(state->cmd_resp.desc[slot] + 6) & 0x3fffu) == (info & 0x3fffu));
+	*status = (info >> 20) & 0xfu;
+	memcpy(reply, state->response_payload[slot], MT7601U_FCE_RESP_BYTES);
+	return info & 0x3fffu;
+}
+
+static void test_register_commands(void)
+{
+	static struct mt7601u_runtime runtime;
+	uint8_t p[MT7601U_FCE_TX0_BYTES], out[MT7601U_FCE_RESP_BYTES];
+	uint32_t status, i, bad;
+
+	memset(&runtime, 0, sizeof(runtime));
+	runtime.fce.cmd_resp.desc[0][7] = 0xc0u;
+	runtime.fce.cmd_resp.desc[1][7] = 0xc0u;
+	register_files = 1;
+	memset(p, 0, sizeof(p));
+
+	/* Writes are acknowledged with 8 bytes, whatever their length. */
+	for (i = 0; i < 24; i++) {
+		store_le32(p + i * 8, 0x411400u + i * 4);
+		store_le32(p + i * 8 + 4, 0x1000u + i);
+	}
+	for (i = 1; i <= 24; i++) {
+		assert(command_reply(&runtime, CMD_RANDOM_WRITE, p, (uint16_t)(i * 8),
+				     &status, out) == 8 && status == 0);
+		assert(memcmp(out, p, 8) == 0);
+	}
+	assert(MMIO32(0x411400u + 23 * 4) == 0x1017u);
+	store_le32(p, 0x411500u);
+	assert(command_reply(&runtime, CMD_BURST_WRITE, p, 192, &status, out) == 8);
+	assert(status == 0);
+	/* So are commands that fail, and ones nobody knows. */
+	assert(command_reply(&runtime, CMD_RANDOM_WRITE, p, 12, &status, out) == 8);
+	assert(status == 1);
+	unknown_length = 80;
+	assert(command_reply(&runtime, CMD_TDLS_CH_SW, p, 80, &status, out) == 8);
+	assert(status == 1);
+	unknown_length = 8;
+	assert(command_reply(&runtime, CMD_RANDOM_WRITE, p, 0, &status, out) == 8);
+	assert(status == 1 && load_le32(out) == 0 && load_le32(out + 4) == 0);
+	/* FUN_SET's version answer sits inside the acknowledgement. */
+	store_le32(p, FIRMWARE_VERSION);
+	store_le32(p + 4, 0);
+	assert(command_reply(&runtime, CMD_FUN_SET_OP, p, 8, &status, out) == 8);
+	assert(status == 0 && load_le32(out) == MT7601U_FW_IDENTITY);
+
+	/* RANDOM_READ: WLAN, SYS, BBP, RF and the log ring in one command. */
+	MMIO32(0x411400u) = 0xcafe0001u;
+	MMIO32(0x400080u) = 0xcafe0002u;
+	MMIO32(MT7601U_LOG_RING_BASE + 8u) = 0xcafe0003u;
+	bbp_file[47] = 0xb4u;
+	rf_file[5][59] = 0xc5u;
+	store_le32(p, 0x411400u);
+	store_le32(p + 8, 0x400080u);
+	store_le32(p + 16, MT_MCU_BBP_BASE | 47u);
+	store_le32(p + 24, MT_MCU_RF_BASE | (5u << 16) | 59u);
+	store_le32(p + 32, MT7601U_LOG_RING_BASE + 8u);
+	assert(command_reply(&runtime, CMD_RANDOM_READ, p, 40, &status, out) == 40);
+	assert(status == 0);
+	assert(load_le32(out) == 0x411400u && load_le32(out + 4) == 0xcafe0001u);
+	assert(load_le32(out + 12) == 0xcafe0002u && load_le32(out + 20) == 0xb4u);
+	assert(load_le32(out + 28) == 0xc5u && load_le32(out + 36) == 0xcafe0003u);
+	/* Neither ILM nor anything else outside the register windows. */
+	{
+		static const uint32_t invalid[] = {
+			0u, 0xc000u, 0xcffcu, MT7601U_LOG_RING_END, 0x411402u, 0x420000u, 0x400400u,
+			MT_MCU_BBP_BASE | 256u, MT_MCU_RF_BASE | 64u,
+			MT_MCU_RF_BASE | (16u << 16), 0xc0000000u,
+		};
+
+		for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+			bad = runtime.host_reject_count;
+			store_le32(p, invalid[i]);
+			assert(command_reply(&runtime, CMD_RANDOM_READ, p, 8, &status, out) == 8);
+			assert(status == 1 && runtime.host_reject_count == bad + 1);
+			store_le32(p + 4, 1);
+			assert(command_reply(&runtime, CMD_BURST_READ, p, 8, &status, out) == 8);
+			assert(status == 1);
+			store_le32(p + 4, 0);
+			assert(command_reply(&runtime, CMD_READ_MODIFY_WRITE, p, 12, &status, out) == 8);
+			assert(status == 1);
+		}
+	}
+	/* A serial port that does not answer fails the command. */
+	register_fault = 1;
+	store_le32(p, MT_MCU_BBP_BASE | 47u);
+	assert(command_reply(&runtime, CMD_RANDOM_READ, p, 8, &status, out) == 8);
+	assert(status == 1);
+	register_fault = 0;
+
+	/* BURST_READ: address, then the words. 47 is the driver's largest. */
+	for (i = 0; i < 49; i++)
+		MMIO32(0x411600u + i * 4) = 0xd000u + i;
+	for (i = 0; i <= 49; i++) {
+		store_le32(p, 0x411600u);
+		store_le32(p + 4, i);
+		assert(command_reply(&runtime, CMD_BURST_READ, p, 8, &status, out) ==
+		       (i == 0 ? 8 : (i + 1) * 4));
+		assert(status == 0 && load_le32(out) == 0x411600u);
+		if (i != 0)
+			assert(load_le32(out + 4) == 0xd000u &&
+			       load_le32(out + i * 4) == 0xd000u + i - 1);
+	}
+	for (i = 0; i < 3; i++) {
+		static const uint32_t words[] = { 50, 0x7fffffffu, 0xffffffffu };
+
+		store_le32(p, 0x411600u);
+		store_le32(p + 4, words[i]);
+		assert(command_reply(&runtime, CMD_BURST_READ, p, 8, &status, out) == 8);
+		assert(status == 1);
+	}
+	assert(command_reply(&runtime, CMD_BURST_READ, p, 4, &status, out) == 8);
+	assert(status == 1);
+
+	/* READ_MODIFY_WRITE: clear the mask, then set the value. */
+	MMIO32(0x411400u) = 0xffff00ffu;
+	bbp_file[4] = 0xf1u;
+	rf_file[0][4] = 0x81u;
+	store_le32(p, 0x411400u);
+	store_le32(p + 4, 0x0ff000f0u);
+	store_le32(p + 8, 0x01200040u);
+	store_le32(p + 12, MT_MCU_BBP_BASE | 4u);
+	store_le32(p + 16, 0x18u);
+	store_le32(p + 20, 0x08u);
+	store_le32(p + 24, MT_MCU_RF_BASE | 4u);
+	store_le32(p + 28, 0x80u);
+	store_le32(p + 32, 0x02u);
+	assert(command_reply(&runtime, CMD_READ_MODIFY_WRITE, p, 36, &status, out) == 8);
+	assert(status == 0 && MMIO32(0x411400u) == 0xf12f004fu);
+	assert(bbp_file[4] == 0xe9u && rf_file[0][4] == 0x03u);
+	assert(command_reply(&runtime, CMD_READ_MODIFY_WRITE, p, 8, &status, out) == 8);
+	assert(status == 1);
+	assert(command_reply(&runtime, CMD_READ_MODIFY_WRITE, p, 0, &status, out) == 8);
+	assert(status == 1);
+
+	/* Key RAM stays out of the diagnostics when a command reads it. */
+	MMIO32(0x418000u) = 0x5ec4e700u;
+	WLAN_COM_REG3 = 0;
+	store_le32(p, 0x418000u);
+	assert(command_reply(&runtime, CMD_RANDOM_READ, p, 8, &status, out) == 8);
+	assert(status == 0 && WLAN_COM_REG3 == 0 && runtime.host_last_value == 0);
+
+	/* A packet that is no command gets a failed acknowledgement. */
+	drain_response(&runtime);
+	bad = runtime.fce.count_bad;
+	i = runtime.fce.idx_resp;
+	execute_command(&runtime, 0x50000u | 80u, p, 80);
+	assert(runtime.fce.count_bad == bad + 1);
+	assert((load_le32(runtime.fce.cmd_resp.desc[i] + 12) & 0xf03fffu) == 0x100008u);
+	register_files = 0;
+}
+
 int main(void)
 {
 	struct mt7601u_runtime runtime = {0};
@@ -1359,6 +1556,7 @@ int main(void)
 	assert(runtime.fce.count_responses == 1);
 	assert((load_le32(runtime.fce.cmd_resp.desc[0] + 12) & 0x00ff0000u) == 0x00110000u);
 
+	test_register_commands();
 	test_events(&runtime);
 	test_power();
 	{

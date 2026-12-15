@@ -131,6 +131,81 @@ before and after both dry runs. This run exercised readout and planning.
 The utility's bundled kernel module failed to build against the current
 kernel headers with mac80211 callback signature mismatches.
 
+## Vendor driver on an IMILAB A1, 2026-12-15
+
+First run on a second chip, silicon revision `76010500`, soldered into a Xiaomi
+IMILAB A1 camera (CMSXJ19E), and with MediaTek's vendor driver
+(`JEDI.MP1.mt7601u.v1.12.2.2`) on the stock Linux 4.9.84. The driver embeds its
+firmware, so the images replaced the IMILAB one inside a copy of the module,
+loaded from RAM. Each load followed a power cycle of the chip through its supply
+GPIO. The control is the unmodified module.
+
+| Image | Bytes | SHA-256 |
+| --- | --- | --- |
+| Quiet | 35,916 | `2c4b549204f3f698d8d1f5198ddb8ae01e43993c741d4fcb02185e441cc58dcb` |
+| Verbose | 41,460 | `1a24ff04cc01f8a6dce67c43e6efc09de33ccb65f0e96af3c6fbcf43d0871fc7` |
+
+1.1.1 associated and carried traffic, but the driver logged `Expect response
+len(0), Command response len(N) invalid` for register writes: it expects the
+8-byte acknowledgement that IMILAB sends, and 1.1.1 echoed the whole command.
+The message had no other effect. These images acknowledge as IMILAB does.
+
+| | Cold loads | Length messages after a load |
+| --- | --- | --- |
+| 1.1.1 quiet | 1 | 79 |
+| Quiet | 2 | 0 |
+| Verbose | 1 | 0 |
+
+Every load associated with WPA2-PSK, got its DHCP lease in 4 to 6 seconds and
+answered 200 of 200 pings. 15-minute soaks, alternating TCP upload and download,
+with the camera application running:
+
+| | Control | Quiet |
+| --- | --- | --- |
+| Transfer rounds, failed | 40, 0 | 39, 0 |
+| Upload, average (minimum), Mbps | 10.7 (8.8) | 10.1 (8.8) |
+| Download, average (minimum), Mbps | 45.8 (25.2) | 41.5 (28.8) |
+| Pings answered | 895 of 900 | 899 of 900 |
+| Link drops, command timeouts | 0 | 0 |
+
+One run each, so the difference in averages is not a measured regression, nor
+ruled out as one. These images still had the filter calibration described next.
+The vendor driver also ignores the status of a response, so a failed
+calibration would not show in its log.
+
+### Bandwidth filter calibration (fixed)
+
+Every release up to 1.1.1 left the baseband filters at the end of their range.
+The search compared two samples that were always zero, so it never stopped
+before code 63. That copied what was taken for a defect of the IMILAB image:
+its `lbi [sp+0x68]` at ILM `0x876e` and `0x898a` was read as the first byte of a
+big-endian word. The runtime stores data little-endian, so the byte is the
+sample, and the IMILAB search works.
+
+RF registers on the camera, read by a test build of the vendor driver under
+OpenIPC's Linux 4.9.84, the same on every load:
+
+| Image | Loads | B5.R6, R7 | B5.R58, R59 | B0.R59 |
+| --- | --- | --- | --- | --- |
+| IMILAB | 3 | `33`, `33` | `28`, `28` | `09` |
+| 1.1.1 quiet | 1 | `3f`, `3f` | `3f`, `3f` | `3f` |
+| Fixed quiet | 3 | `33`, `33` | `28`, `28` | `09` |
+
+The same build sent `RANDOM_READ` (WLAN, BBP and RF registers), `BURST_READ` of
+47 words and `READ_MODIFY_WRITE`, and compared them with direct reads: 22 of 22
+checks passed on IMILAB and on the fixed image. With the fixed image the camera
+then streamed 1080p H.264 over RTSP for 9 minutes: 10,805 frames at 20 per
+second, 538 of 540 pings answered.
+
+| Fixed image | Bytes | SHA-256 |
+| --- | --- | --- |
+| Quiet | 36,012 | `a14c43373fad6751cb90833afc8d7fcc51ba06b1b31d775b4d9a846bf09e320b` |
+| Verbose | 41,564 | `d43855b27fceb6f07b808e6e80b195dcbef6413d760baca6e10f5b1303016bda` |
+
+The 2026-12-08 series has not been repeated with the fixed calibration, the
+effect on range and throughput has not been measured, and the fixed verbose
+image has not been run on hardware.
+
 ## Hardware series, 2026-12-08
 
 Run with [`tools/qualify.py`](tools/qualify.py) on one `148f:7601` adapter

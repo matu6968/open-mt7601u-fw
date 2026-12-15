@@ -68,7 +68,7 @@ static uint32_t tick(struct mt7601u_bw_dpd_result *r) {
  return n==100000?MT7601U_CAL_TIMER:0;
 }
 int32_t mt7601u_bw_word_sample(uint32_t word) {
- unsigned value=(word>>24)&127; return value<64?(int32_t)value:(int32_t)value-128;
+ unsigned value=word&127; return value<64?(int32_t)value:(int32_t)value-128;
 }
 int32_t mt7601u_dpd_metric(const uint8_t samples[11],uint8_t tail) {
  int32_t sum=0; unsigned i; for(i=0;i<11;i++) sum+=samples[i]; return sum+(int32_t)tail*55/-10;
@@ -186,9 +186,6 @@ static uint32_t bw_search(unsigned mode,struct mt7601u_bw_dpd_result *r,uint8_t 
    else TRY(ru(5,7,127,code,0));
    TRY(bw_sample(mode,width,code,&raw,r));
    if(baseline-mt7601u_bw_word_sample(raw)>target) break;
-   /* Verified original LBI of the first byte of a BE uint32_t containing
-    * the zero-extended BBP byte: both signed operands are zero. Preserve
-    * this reference behavior, rather than invent calibrated measurements. */
   }
   result[width]=code<64?code:63;
  }

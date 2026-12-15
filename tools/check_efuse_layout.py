@@ -77,7 +77,7 @@ def audit_assembly(assembly):
         base = re.search(r"\[\s*(\$[a-z0-9]+)", operands)
         if base and in_rom(values.get(base[1])):
             errors.append("IROM memory reference: " + line.strip())
-        if opcode in ("jr", "jral", "jral5", "ret", "ret5") and registers and in_rom(values.get(registers[0])):
+        if opcode in ("jr", "jr5", "jral", "jral5", "ret", "ret5") and registers and in_rom(values.get(registers[0])):
             errors.append("IROM indirect control transfer: " + line.strip())
         immediate = re.search(r"#?(0x[0-9a-f]+|-?\d+)\s*$", operands)
         number = int(immediate[1], 16 if immediate[1].startswith('0x') else 10) if immediate else None
@@ -94,7 +94,9 @@ def audit_assembly(assembly):
             source = values.get(registers[1])
             if source is not None:
                 value = source | number if opcode == "ori" else source + number
-        if opcode.startswith("jal") or opcode.startswith("lmw"):
+        # Calls clobber registers. Nothing runs on past an unconditional jump
+        # or return: the code after it is reached from elsewhere.
+        if opcode.startswith(("jal", "lmw")) or opcode in ("j", "j8", "jr", "jr5", "ret", "ret5"):
             values.clear()
         elif registers and not (opcode.startswith(("swi", "shi", "sbi", "sw", "sh", "sb", "smw", "b", "j", "ret"))):
             values[registers[0]] = value

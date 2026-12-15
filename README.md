@@ -97,9 +97,16 @@ See the [Linux LED setup](linux/README.md#led-indicator).
 ## Support and evidence
 
 The station command interface implements queue selection, atomic TSSI, the
-bandwidth-filter selector, burst and tagged writes, bounded log reads, and
-calibration IDs 1, 4, 5, 6, 7, 8, and 9. An unsupported request fails when it
+bandwidth-filter selector, burst and random register reads and writes,
+read-modify-write, and calibration IDs 1, 4, 5, 6, 7, 8, and 9. Random
+accesses and read-modify-write also reach BBP and RF registers. Reads cover the
+register windows and the log ring. An unsupported request fails when it
 requests a response. Sequence zero suppresses the response.
+
+As in the vendor firmware, a response is an 8-byte acknowledgement. Only the
+two reads return data: a random read returns the request with its values filled
+in, and a burst read returns the address followed by up to 49 words. MediaTek's
+vendor driver checks these lengths. Linux's `mt7601u` does not.
 
 See [qualification status](QUALIFICATION.md) for exact-image testing and
 [firmware diagnostics](LOGGING.md) for event provenance. In the 2026-12-08

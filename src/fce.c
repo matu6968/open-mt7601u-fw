@@ -9,6 +9,9 @@
 #include "mt7601u_log_ring.h"
 #include "mt7601u_power.h"
 
+/* IMILAB takes up to 63 words. The reply has to fit the command buffer. */
+#define BURST_READ_MAX_WORDS	(MT7601U_FCE_TX0_BYTES / 4u - 1u)
+
 static void dma_barrier(void)
 {
 	__asm__ volatile ("" ::: "memory");
@@ -357,6 +360,21 @@ int mt7601u_cpu_tx(const uint8_t *frame, uint32_t length, uint8_t wcid,
 	return 0;
 }
 
+/* Register commands reach what EP0 reaches, BBP and RF registers through
+ * their serial ports, and the log ring. */
+static int command_read32(struct mt7601u_runtime *runtime, uint32_t address,
+		uint32_t *value)
+{
+	if ((address & 3u) == 0u && address >= MT7601U_LOG_RING_BASE &&
+			address <= MT7601U_LOG_RING_END - 4u) {
+		*value = MMIO32(address);
+		return 1;
+	}
+	mt7601u_host_access_begin(runtime, MT7601U_HOST_OP_FCE_READ,
+			address, 4u, 0u);
+	return mt7601u_host_read32(runtime, address, value);
+}
+
 __attribute__((noinline))
 static uint32_t run_command_body(struct mt7601u_runtime *runtime,
 		uint32_t command, uint8_t *payload, uint16_t length)
@@ -448,13 +466,56 @@ static uint32_t run_command_body(struct mt7601u_runtime *runtime,
 		if (length == 0u || (length & 7u) != 0u || length > 192u)
 			return 1u;
 		for (i = 0u; i < (uint32_t)length / 4u; i += 2u) {
-			uint32_t address = load_le32(payload + i * 4u);
+			uint32_t value;
 
-			if ((address & 3u) != 0u ||
-				address < MT7601U_LOG_RING_BASE ||
-				address > MT7601U_LOG_RING_END - 4u)
+			if (!command_read32(runtime, load_le32(payload + i * 4u),
+					&value))
 				return 1u;
-			store_le32(payload + (i + 1u) * 4u, MMIO32(address));
+			store_le32(payload + (i + 1u) * 4u, value);
+		}
+		return 0u;
+	}
+
+	if (command == CMD_BURST_READ) {
+		uint32_t address, count;
+
+		/* The reply is the address word, then count data words, in the
+		 * command's own buffer (IMILAB cmd_burst_read, ILM 0x19c4). */
+		if (length < 8u)
+			return 1u;
+		address = load_le32(payload);
+		count = load_le32(payload + 4u);
+		if (count > BURST_READ_MAX_WORDS)
+			return 1u;
+		for (i = 1u; i <= count; i++, address += 4u) {
+			uint32_t value;
+
+			if (!command_read32(runtime, address, &value))
+				return 1u;
+			store_le32(payload + i * 4u, value);
+		}
+		return 0u;
+	}
+
+	if (command == CMD_READ_MODIFY_WRITE) {
+		/* Address, bits to clear, bits to set (IMILAB
+		 * cmd_read_modify_write, ILM 0x2148). */
+		if (length == 0u || length % 12u != 0u)
+			return 1u;
+		for (i = 0u; i < (uint32_t)length; i += 12u) {
+			uint32_t address = load_le32(payload + i);
+			uint32_t value;
+
+			mt7601u_host_access_begin(runtime,
+				MT7601U_HOST_OP_FCE_READ, address, 4u, 0u);
+			if (!mt7601u_host_read32(runtime, address, &value))
+				return 1u;
+			value = (value & ~load_le32(payload + i + 4u)) |
+				load_le32(payload + i + 8u);
+			mt7601u_host_access_begin(runtime,
+				MT7601U_HOST_OP_FCE_WRITE, address, 4u, value);
+			if (!mt7601u_host_write32(runtime, address, value))
+				return 1u;
 		}
 		return 0u;
 	}
@@ -533,30 +594,20 @@ static uint32_t run_command(struct mt7601u_runtime *runtime,
 	return status;
 }
 
-static void service_command(struct mt7601u_runtime *runtime,
-		uint8_t index, volatile uint8_t *desc)
+/* IMILAB cmd_dispatch (ILM 0x2348) answers every command with an 8-byte
+ * acknowledgement, the head of the command's own buffer, except the two that
+ * return data. MediaTek's vendor driver checks for that length. */
+#define COMMAND_ACK_BYTES	8u
+
+static void execute_command(struct mt7601u_runtime *runtime, uint32_t txinfo,
+		uint8_t *payload, uint16_t length)
 {
 	struct mt7601u_fce_state *state = &runtime->fce;
-	uint32_t pointer = load_le32(desc);
-	uint32_t txinfo;
-	uint16_t length;
-	uint8_t *payload;
+	uint16_t reply = length < COMMAND_ACK_BYTES ? length : COMMAND_ACK_BYTES;
+	uint32_t burst_words;
 	uint32_t status;
 	uint8_t command;
 
-	length = load_le16(desc + 6);
-	length &= 0x3fffu;
-	if (length > MT7601U_FCE_TX0_BYTES) {
-		state->count_bad++;
-		return;
-	}
-	if (pointer != (uint32_t)(uintptr_t)state->tx0_payload[index]) {
-		state->count_bad++;
-		return;
-	}
-	payload = (uint8_t *)(uintptr_t)pointer;
-	txinfo = load_le32(desc + 12);
-	state->last_txinfo = txinfo;
 	if ((txinfo & MT7601U_TXINFO_TYPE_MASK) !=
 			(MT7601U_DMA_COMMAND << MT7601U_TXINFO_TYPE_SHIFT)) {
 		state->count_bad++;
@@ -571,9 +622,38 @@ static void service_command(struct mt7601u_runtime *runtime,
 			mt7601u_log_printf("CmdInfo.Field.Cmd_Type = %d\n",
 					   command);
 		}
+		/* The first data word replaces the word count. */
+		burst_words = load_le32(payload + 4u);
 		status = run_command(runtime, command, payload, length);
+		if (command == CMD_RANDOM_READ)
+			reply = length;
+		else if (command == CMD_BURST_READ && status == 0u)
+			reply = (uint16_t)((burst_words + 1u) * 4u);
 	}
-		send_command_response(runtime, txinfo, status, payload, length);
+	send_command_response(runtime, txinfo, status, payload, reply);
+}
+
+static void service_command(struct mt7601u_runtime *runtime,
+		uint8_t index, volatile uint8_t *desc)
+{
+	struct mt7601u_fce_state *state = &runtime->fce;
+	uint32_t pointer = load_le32(desc);
+	uint32_t txinfo;
+	uint16_t length;
+
+	length = load_le16(desc + 6);
+	length &= 0x3fffu;
+	if (length > MT7601U_FCE_TX0_BYTES) {
+		state->count_bad++;
+		return;
+	}
+	if (pointer != (uint32_t)(uintptr_t)state->tx0_payload[index]) {
+		state->count_bad++;
+		return;
+	}
+	txinfo = load_le32(desc + 12);
+	state->last_txinfo = txinfo;
+	execute_command(runtime, txinfo, state->tx0_payload[index], length);
 	state->count_commands++;
 }
 

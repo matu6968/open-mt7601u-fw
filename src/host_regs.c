@@ -17,8 +17,9 @@ static uint32_t diagnostic_value(uint32_t address, uint32_t value)
 	return value;
 }
 
-/* RANDOM_WRITE's high bits select serial BBP/RF operations. They are not
- * MCU memory windows (Imilab cmd_random_write, 0x20c4). */
+/* The high bits of a register command's address select serial BBP/RF
+ * operations. They are not MCU memory windows (Imilab cmd_random_read,
+ * cmd_random_write and cmd_read_modify_write, 0x2050, 0x20c4, 0x2148). */
 static int indirect_address_valid(uint32_t address)
 {
 	if ((address & 0xffff0000u) == MT_MCU_BBP_BASE)
@@ -37,6 +38,20 @@ static int indirect_write(uint32_t address, uint32_t value)
 	else
 		status = mt7601u_rf_write((address >> 16) & 15u,
 			address & 63u, (uint8_t)value);
+	return status == MT7601U_RF_BBP_OK;
+}
+
+static int indirect_read(uint32_t address, uint32_t *value)
+{
+	enum mt7601u_rf_bbp_status status;
+	uint8_t byte = 0u;
+
+	if ((address & 0xc0000000u) == MT_MCU_BBP_BASE)
+		status = mt7601u_bbp_read(address & 255u, &byte);
+	else
+		status = mt7601u_rf_read((address >> 16) & 15u,
+			address & 63u, &byte);
+	*value = byte;
 	return status == MT7601U_RF_BBP_OK;
 }
 
@@ -65,7 +80,8 @@ void mt7601u_host_access_begin(struct mt7601u_runtime *runtime,
 	runtime->host_last_width = width;
 	runtime->host_last_stage = MT7601U_HOST_STAGE_REQUEST;
 	runtime->host_last_value = diagnostic_value(address, value);
-	if (operation == MT7601U_HOST_OP_EP0_READ)
+	if (operation == MT7601U_HOST_OP_EP0_READ ||
+	    operation == MT7601U_HOST_OP_FCE_READ)
 		runtime->host_read_count++;
 	else if (operation == MT7601U_HOST_OP_EP0_WRITE ||
 		 operation == MT7601U_HOST_OP_FCE_WRITE)
@@ -91,8 +107,7 @@ void mt7601u_host_access_reject(struct mt7601u_runtime *runtime)
 int mt7601u_host_read32(struct mt7601u_runtime *runtime,
 		uint32_t address, uint32_t *value)
 {
-	if (!mt7601u_host_address_valid(address, 4u) ||
-		(address & 0xc0000000u) != 0u) {
+	if (!mt7601u_host_address_valid(address, 4u)) {
 		runtime->host_last_address = address;
 		mt7601u_host_access_reject(runtime);
 		return 0;
@@ -100,7 +115,14 @@ int mt7601u_host_read32(struct mt7601u_runtime *runtime,
 	runtime->host_last_address = address;
 	mt7601u_host_access_stage(runtime, MT7601U_HOST_STAGE_MMIO,
 		runtime->host_last_value);
-	*value = MMIO32(address);
+	if (indirect_address_valid(address)) {
+		if (!indirect_read(address, value)) {
+			mt7601u_host_access_reject(runtime);
+			return 0;
+		}
+	} else {
+		*value = MMIO32(address);
+	}
 	mt7601u_host_access_stage(runtime, MT7601U_HOST_STAGE_COMPLETE,
 		*value);
 	return 1;
